@@ -385,10 +385,15 @@ fn build(layout: MeshLayout, outputs: &[(SigElement, Source)]) -> Vec<u8> {
     let [i0, i1, i2, _] = load(&mut s, prim_at);
     // Culled: a primitive at or past the group's count, or one naming a
     // vertex at or past its vertex count (the program set no such vertex).
+    // A vertex past the declared most is culled too: the group's places
+    // end there, whatever count it set.
     let mut culled = s.m.cmp(b, pred::IUGE, primitive, count_p);
+    let most = k(&mut s, layout.max_vertices);
     for i in [i0, i1, i2] {
         let past = s.m.cmp(b, pred::IUGE, i, count_v);
         culled = s.m.bin(b, Bin::Or, culled, past);
+        let beyond = s.m.cmp(b, pred::IUGE, i, most);
+        culled = s.m.bin(b, Bin::Or, culled, beyond);
     }
     let (zero, one) = (k(&mut s, 0), k(&mut s, 1));
     let is_first = s.m.cmp(b, pred::EQ, corner, zero);
