@@ -261,9 +261,16 @@ fn default_console(asked: Option<Console>) -> Console {
 }
 
 fn main() -> Result<()> {
+    // `vodka.env` beside the executable: the `LARP_*` switches for a launcher that does not
+    // pass the user's environment variables. Read before anything else reads the environment.
+    // SAFETY: the first statement of the main thread; no other thread of ours exists yet.
+    let env_file = unsafe { larp_core::envfile::load_beside_exe() };
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    if let Some(report) = &env_file {
+        report.log();
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(

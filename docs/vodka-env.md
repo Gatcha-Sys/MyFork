@@ -1,0 +1,32 @@
+# `vodka.env`
+
+A launcher that starts `vodka.exe` without your environment variables (AmericasLauncher is one) cannot
+pass the `LARP_*` switches. Put them in a file named `vodka.env` in the same folder as `vodka.exe`
+instead:
+
+```
+# a comment
+LARP_D3D12_DEBUG=1
+LARP_ASYNC_COMPUTE=0
+```
+
+- One `NAME=value` per line. Blank lines and lines starting with `#` or `;` are skipped. A leading `set `
+  is accepted. A value may be in matching `"` or `'`.
+- Only names that start with `LARP_` are read; anything else is listed in the log as not taken.
+- A variable that the process already has wins over the file.
+- The log (`%LOCALAPPDATA%\larp\vodka-last-run.log`) has a line `vodka.env: settings read` with what was
+  applied. Change the file and start the game again; nothing else is needed.
+
+## Switches that help find a GPU hang (device removed, `0x887A0006`)
+
+Try one change at a time and keep the log of each run.
+
+| Line | What it tells |
+|---|---|
+| `LARP_D3D12_DEBUG=1` | Turns on the D3D12 debug layer (needs Windows' "Graphics Tools" feature). The first error it finds is added to the crash line (`debug layer: ...`). Slower. |
+| `LARP_ASYNC_COMPUTE=1` | Turns the true compute queue back on (off by default on Vega). If it crashes again only with this on, the compute queue's barriers are the problem. |
+| `LARP_ONE_QUEUE=1` | Runs the title's compute submissions on the graphics queue. |
+| `LARP_SPLIT_WAVES=0` | Turns split waves off: console programs of 32 lanes are refused by the driver instead of run. Tells whether the hang is in a split-wave program. |
+| `LARP_BARYCENTRICS=0` or `1` | Forces the barycentric fallback off or on. |
+| `LARP_SKIP_PIPELINES=<16-digit hash>,...` | Leaves out the pipelines with these shader hashes (the hashes are in the crash line). |
+| `LARP_LEGACY_BARRIERS=1` | Legacy barriers on any GPU (they are already used where the driver has no enhanced barriers). |

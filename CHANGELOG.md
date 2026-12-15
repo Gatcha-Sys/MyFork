@@ -8,6 +8,14 @@
 - **Default console:** `vodka.exe run` without `--console` now starts as Xbox Series S, which needs less card memory and RAM. Before, it started as Series X. The VODKA launcher already passed Series S by default; this covers other launchers that call `vodka.exe` directly. `--console series-x` or `LARP_CONSOLE=series-x` brings Series X back.
 - **Logs and crash data:** Every run writes its log to `%LOCALAPPDATA%\larp\vodka-last-run.log` unless `LARP_LOG_FILE` names another file or is set empty. DRED crash data is recorded by default; `LARP_D3D12_DRED=0` turns it off.
 
+### `vodka.env` for launchers that pass no environment variables
+- **Why:** Some launchers (AmericasLauncher) start `vodka.exe` without the user's environment variables, so no `LARP_*` switch could be used with them.
+- **The file:** `vodka.env` beside `vodka.exe`, one `NAME=value` per line (`#` starts a comment). Only names that start with `LARP_` are read, and a variable that the process already has wins over the file. The log line `vodka.env: settings read` says what was applied. See `docs/vodka-env.md` for the switches that help with a GPU hang.
+
+### Legacy barriers on the compute queue
+- **Why:** The queue-specific compute layouts 25 and 27 stood for states that include `PIXEL_SHADER_RESOURCE`, which a compute list may not move a texture to. A texture barrier on a compute or copy list is now kept to the states that list type has (compute: unordered access, non-pixel shader resource, copy; copy: copy only).
+- **Async compute:** The true compute queue is now off by default on a host with legacy barriers (AMD GCN), and stays on elsewhere. `LARP_ASYNC_COMPUTE=1` turns it on there. This is a guess at the cause of the device removal seen after the menu on Vega; it is not confirmed on hardware.
+
 ### Pixel programs without barycentrics (from Old Wolf)
 - **Why pipelines were refused on Vega:** AMD's driver for GCN has no `SV_Barycentrics` / `GetAttributeAtVertex`. Every pixel program that read them was refused with `E_INVALIDARG` (`host pipeline: refused ... 0x80070057`).
 - **Fallback:** Where `D3D12_OPTIONS3.BarycentricsSupported` is false, an interpolation with computed weights becomes the hardware's own interpolation, a per-vertex value (P10/P20) becomes zero, and a raw barycentric read becomes zero. This is ported from bymsec/victory-rx580 (Old Wolf), which does the same on the RX 580. It is an approximation, so some surfaces can shade slightly differently.

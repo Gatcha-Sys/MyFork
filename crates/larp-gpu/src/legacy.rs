@@ -69,9 +69,10 @@ const LAYOUT_UNDEFINED: i32 = -1;
 const COMMON: i32 = 0;
 const RENDER_TARGET: i32 = 0x4;
 const UNORDERED: i32 = 0x8;
+const NON_PIXEL: i32 = 0x40;
 const DEPTH_WRITE: i32 = 0x10;
 const DEPTH_READ: i32 = 0x20;
-const SHADER_READ: i32 = 0x40 | 0x80;
+const SHADER_READ: i32 = NON_PIXEL | 0x80;
 const COPY_DEST: i32 = 0x400;
 const COPY_SOURCE: i32 = 0x800;
 const RESOLVE_DEST: i32 = 0x1000;
@@ -80,22 +81,37 @@ const SHADING_RATE_SOURCE: i32 = 0x0100_0000;
 const GENERIC_READ_BUFFER: i32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800;
 
 /// The legacy state a texture layout stands for (`D3D12_BARRIER_LAYOUT`; 31, the console's
-/// back buffer handed to the display, and the queue-specific layouts as their kind).
+/// back buffer handed to the display, and the queue-specific layouts as their kind). The
+/// compute queue's layouts (25, 27) have no pixel-shader state: a compute list may not move a
+/// texture into one.
 pub(crate) fn state_of(layout: i32) -> i32 {
     match layout {
         0 | 18 | 24 | 30 | 31 | LAYOUT_UNDEFINED => COMMON,
-        1 | 19 | 25 => SHADER_READ | COPY_SOURCE,
+        1 | 19 => SHADER_READ | COPY_SOURCE,
+        25 => NON_PIXEL | COPY_SOURCE,
         2 => RENDER_TARGET,
         3 | 20 | 26 => UNORDERED,
         4 => DEPTH_WRITE,
         5 => DEPTH_READ | SHADER_READ,
-        6 | 21 | 27 => SHADER_READ,
+        6 | 21 => SHADER_READ,
+        27 => NON_PIXEL,
         7 | 22 | 28 => COPY_SOURCE,
         8 | 23 | 29 => COPY_DEST,
         9 => RESOLVE_SOURCE,
         10 => RESOLVE_DEST,
         11 => SHADING_RATE_SOURCE,
         _ => COMMON,
+    }
+}
+
+/// The texture states a command list of `kind` may move a resource to or from: a compute list
+/// has no target, depth, resolve, shading-rate or pixel-shader state, and a copy list only the
+/// copy ones (an invalid barrier there can lose the device on a card that does not check it).
+fn allowed(kind: D3D12_COMMAND_LIST_TYPE) -> i32 {
+    match kind {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE => UNORDERED | NON_PIXEL | COPY_DEST | COPY_SOURCE,
+        D3D12_COMMAND_LIST_TYPE_COPY => COPY_DEST | COPY_SOURCE,
+        _ => !0,
     }
 }
 
@@ -303,7 +319,7 @@ fn planes(format: DXGI_FORMAT) -> u32 {
     }
 }
 
-fn texture(t: &D3D12_TEXTURE_BARRIER, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+fn texture(t: &D3D12_TEXTURE_BARRIER, mask: i32, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     // the first half of a split barrier: its second half is recorded whole
     if t.SyncAfter.0 == SYNC_SPLIT {
         return;
@@ -317,8 +333,8 @@ fn texture(t: &D3D12_TEXTURE_BARRIER, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     };
     // SAFETY: a live resource the caller holds through the call.
     let desc = unsafe { resource.GetDesc() };
-    let before = legal(desc.Flags, state_of(t.LayoutBefore.0));
-    let after = legal(desc.Flags, state_of(t.LayoutAfter.0));
+    let before = legal(desc.Flags, state_of(t.LayoutBefore.0)) & mask;
+    let after = legal(desc.Flags, state_of(t.LayoutAfter.0)) & mask;
     if before == after {
         if after & UNORDERED != 0 {
             out.push(uav(Some(&t.pResource)));
@@ -350,6 +366,7 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
         }
         let mut out: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
         let mut global = false;
+        let mask = allowed(list.GetType());
         for g in groups {
             let n = g.NumBarriers as usize;
             match g.Type {
@@ -375,7 +392,7 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
                 D3D12_BARRIER_TYPE_TEXTURE => {
                     let all = std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n);
                     for t in all {
-                        texture(t, &mut out);
+                        texture(t, mask, &mut out);
                     }
                 }
                 _ => {}
@@ -429,5 +446,31 @@ mod tests {
         assert_eq!(state_of(LAYOUT_UNDEFINED), COMMON);
         assert_eq!(state_of(31), COMMON);
         assert_eq!(state_of(5) & DEPTH_READ, DEPTH_READ);
+    }
+
+    #[test]
+    fn the_compute_queues_layouts_have_no_pixel_shader_state() {
+        // 21 and 27: the direct and the compute queue's shader resource layouts
+        assert_eq!(state_of(21), NON_PIXEL | 0x80);
+        assert_eq!(state_of(27), NON_PIXEL);
+        assert_eq!(state_of(25), NON_PIXEL | COPY_SOURCE);
+        for layout in [24, 25, 26, 27, 28, 29] {
+            assert_eq!(state_of(layout) & !allowed(D3D12_COMMAND_LIST_TYPE_COMPUTE), 0, "layout {layout}");
+        }
+    }
+
+    #[test]
+    fn a_compute_or_copy_list_is_kept_to_its_states() {
+        let compute = allowed(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        // generic layouts used on a compute list lose the pixel-shader bit, not the rest
+        assert_eq!(state_of(6) & compute, NON_PIXEL);
+        assert_eq!(state_of(1) & compute, NON_PIXEL | COPY_SOURCE);
+        assert_eq!(state_of(2) & compute, 0);
+        assert_eq!(state_of(4) & compute, 0);
+        assert_eq!(state_of(3) & compute, UNORDERED);
+        let copy = allowed(D3D12_COMMAND_LIST_TYPE_COPY);
+        assert_eq!(state_of(8) & copy, COPY_DEST);
+        assert_eq!(state_of(3) & copy, 0);
+        assert_eq!(allowed(D3D12_COMMAND_LIST_TYPE_DIRECT), !0);
     }
 }

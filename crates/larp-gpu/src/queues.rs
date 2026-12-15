@@ -89,13 +89,22 @@ pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
-        let on = !one()
-            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
-                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
-            };
+        // Default OFF on a host with legacy resource barriers (AMD GCN: Vega, Polaris): the compute
+        // queue's lists may not move a texture to or from a graphics state, and the title's moves
+        // were written for enhanced barriers; `LARP_ASYNC_COMPUTE=1` turns it on there.
+        let asked = std::env::var("LARP_ASYNC_COMPUTE").ok().map(|v| v.trim().to_ascii_lowercase());
+        let wanted = match asked.as_deref() {
+            Some("0" | "off" | "false" | "no") => false,
+            Some("1" | "on" | "true" | "yes") => true,
+            _ => !crate::legacy::on(),
+        };
+        let on = !one() && wanted;
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        } else if !one() && asked.is_none() && crate::legacy::on() {
+            tracing::info!(
+                "host queues: no true async compute queue on a host with legacy barriers (LARP_ASYNC_COMPUTE=1 asks for it)"
+            );
         }
         on
     })
