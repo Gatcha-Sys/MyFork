@@ -3394,7 +3394,9 @@ pub(crate) fn dred_on() -> bool {
 /// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
 pub(crate) fn dred_hw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    // On unless `LARP_D3D12_DRED=0`: GPU crashes on the experimental paths (legacy barriers,
+    // split waves) are reported with the command and pipeline that faulted.
+    *ON.get_or_init(|| std::env::var("LARP_D3D12_DRED").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

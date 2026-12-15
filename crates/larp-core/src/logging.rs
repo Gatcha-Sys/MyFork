@@ -5,7 +5,8 @@
 //! and above whatever the filter asks for; a build with the `diagnostics`
 //! feature can log every level and by default logs the layer's own debug
 //! lines too. Set `LARP_LOG_FILE` to an absolute path to mirror the same
-//! events to a plain-text file, replacing the previous run's log.
+//! events to a plain-text file, replacing the previous run's log; unset, the
+//! log goes to `%LOCALAPPDATA%\larp\vodka-last-run.log` (empty: no file).
 //!
 //! # Levels
 //!
@@ -71,7 +72,13 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
-    let path = std::env::var_os("LARP_LOG_FILE");
+    // Unset: `%LOCALAPPDATA%\\larp\\vodka-last-run.log`, so that a run started by any launcher
+    // leaves its log (`LARP_LOG_FILE=` empty: none).
+    let path = std::env::var_os("LARP_LOG_FILE").or_else(|| {
+        let dir = Path::new(&std::env::var_os("LOCALAPPDATA")?).join("larp");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join("vodka-last-run.log").into_os_string())
+    });
     let _ = subscriber(filter, path.as_deref().map(Path::new)).try_init();
 }
 
