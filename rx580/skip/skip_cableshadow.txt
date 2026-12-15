@@ -1,0 +1,8 @@
+# Cable shadows (power lines in the sun's cascades and local light shadows). The cables themselves stay.
+# 12-04 timing run 035120: MSNC_VS_Cable_Cascade 80 draws a frame, 1.65 ms of GPU time.
+7eefb872d56bb1d8 MSNC_VS_Cable_Cascade
+32c5e0e62380b489 MSNC_VS_Cable_LocalShadow
+eab4a88c7de802ef PS_CableShadow
+8c5512c9589ff899 PS_CableShadow
+4c7bfa5c7bc65187 PS_CableShadow
+fc5d110dd4d27520 PS_CableShadow

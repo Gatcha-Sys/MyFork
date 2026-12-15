@@ -1,0 +1,1277 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [switch]$SelfTest
+)
+
+$ErrorActionPreference = 'Stop'
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+public static class SimMemoryInfo {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MEMORYSTATUSEX {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsProcessorFeaturePresent(uint processorFeature);
+
+    public static bool HasAvx2() {
+        return IsProcessorFeaturePresent(40);
+    }
+
+    public static void GetMemoryGb(out double ramGb, out double commitLimitGb) {
+        ramGb = 0.0;
+        commitLimitGb = 0.0;
+        var st = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)) };
+        if (GlobalMemoryStatusEx(ref st)) {
+            ramGb = Math.Round(st.ullTotalPhys / (1024.0 * 1024.0 * 1024.0), 1);
+            commitLimitGb = Math.Round(st.ullTotalPageFile / (1024.0 * 1024.0 * 1024.0), 1);
+        }
+    }
+}
+
+public sealed class SimProcessRunner : IDisposable {
+    public Process Process { get; private set; }
+    public ConcurrentQueue<string> Lines { get; private set; }
+    private StreamWriter _logWriter;
+    private readonly object _writeLock = new object();
+    private static readonly Regex AnsiRegex = new Regex(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
+
+    public SimProcessRunner(string exePath, string arguments, string workingDir, System.Collections.Generic.IDictionary<string, string> envOverrides, string logFilePath) {
+        Lines = new ConcurrentQueue<string>();
+        if (!string.IsNullOrEmpty(logFilePath)) {
+            _logWriter = new StreamWriter(logFilePath, false, Encoding.UTF8) { AutoFlush = true };
+        }
+        var psi = new ProcessStartInfo {
+            FileName = exePath,
+            Arguments = arguments,
+            WorkingDirectory = workingDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        var toRemove = new System.Collections.Generic.List<string>();
+        foreach (string key in psi.EnvironmentVariables.Keys) {
+            if (key.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) {
+                bool keepPath = key.Equals("VICTORY_CONFIG", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("VICTORY_CACHE_DIR", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("VICTORY_DATA_DIR", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("VICTORY_FIDELITYFX_DIR", StringComparison.OrdinalIgnoreCase);
+                if (!keepPath) toRemove.Add(key);
+            }
+        }
+        foreach (string key in toRemove) psi.EnvironmentVariables.Remove(key);
+        foreach (var kv in envOverrides) {
+            psi.EnvironmentVariables[kv.Key] = kv.Value;
+        }
+        Process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        Process.OutputDataReceived += (s, e) => OnLine(e.Data);
+        Process.ErrorDataReceived += (s, e) => OnLine(e.Data);
+        Process.Start();
+        Process.BeginOutputReadLine();
+        Process.BeginErrorReadLine();
+    }
+
+    private void OnLine(string raw) {
+        if (raw == null) return;
+        string clean = AnsiRegex.Replace(raw, string.Empty);
+        Lines.Enqueue(clean);
+        if (_logWriter != null) {
+            lock (_writeLock) {
+                if (_logWriter != null) _logWriter.WriteLine(clean);
+            }
+        }
+    }
+
+    public void Dispose() {
+        try {
+            if (Process != null) {
+                if (!Process.HasExited) Process.Kill();
+                Process.Dispose();
+            }
+        } catch { }
+        lock (_writeLock) {
+            if (_logWriter != null) {
+                _logWriter.Dispose();
+                _logWriter = null;
+            }
+        }
+    }
+}
+"@
+
+$BundleRoot   = $PSScriptRoot
+$CoreExe      = Join-Path $BundleRoot 'bin\SimLauncherCore.exe'
+$SettingsPath = Join-Path $BundleRoot 'simlauncher_settings.json'
+
+function Test-ValidDirectory([string]$p) {
+    return (-not [string]::IsNullOrWhiteSpace($p)) -and (Test-Path -LiteralPath $p -PathType Container)
+}
+
+function Get-DetectedGpus {
+    $gpus = New-Object System.Collections.Generic.List[string]
+    try {
+        $regItems = Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue
+        foreach ($item in $regItems) {
+            $desc = [string]$item.DriverDesc
+            if ($desc -and -not $gpus.Contains($desc)) { [void]$gpus.Add($desc) }
+        }
+    } catch { }
+    try {
+        $items = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -ExpandProperty Name
+        foreach ($n in $items) {
+            $name = [string]$n
+            if ($name -and -not $gpus.Contains($name)) { [void]$gpus.Add($name) }
+        }
+    } catch {
+        try {
+            $items = Get-WmiObject Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+            foreach ($n in $items) {
+                $name = [string]$n
+                if ($name -and -not $gpus.Contains($name)) { [void]$gpus.Add($name) }
+            }
+        } catch { }
+    }
+    return $gpus
+}
+
+function Get-HardwareProfile {
+    $cpuCores = [Environment]::ProcessorCount
+    $ramGb = 0.0
+    $commitLimitGb = 0.0
+    try {
+        [SimMemoryInfo]::GetMemoryGb([ref]$ramGb, [ref]$commitLimitGb)
+    } catch { }
+    $pageFileGb = if ($commitLimitGb -gt $ramGb) { [math]::Round(($commitLimitGb - $ramGb), 1) } else { 0.0 }
+
+    $vramByName = @{}
+    try {
+        $regItems = Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue
+        foreach ($item in $regItems) {
+            $desc = [string]$item.DriverDesc
+            $qw = $item.'HardwareInformation.qwMemorySize'
+            if ($desc -and $qw -is [ValueType] -and [double]$qw -gt 0) {
+                $gb = [math]::Round(([double]$qw / 1GB), 1)
+                if (-not $vramByName.ContainsKey($desc) -or $gb -gt $vramByName[$desc]) {
+                    $vramByName[$desc] = $gb
+                }
+            }
+        }
+    } catch { }
+
+    $gpus = Get-DetectedGpus
+    $primaryGpu = ''
+    $primaryVramGb = 0.0
+    $hasIntelIgpu = $false
+    $hasDiscreteGpu = $false
+    foreach ($g in $gpus) {
+        if ($g -match 'Intel.*(UHD|Iris|HD Graphics|Arc)') {
+            $hasIntelIgpu = $true
+        } elseif ($g -notmatch 'Microsoft Basic') {
+            $hasDiscreteGpu = $true
+        }
+        $gb = if ($vramByName.ContainsKey($g)) { $vramByName[$g] } else { 0.0 }
+        if ($gb -gt $primaryVramGb) {
+            $primaryGpu = $g
+            $primaryVramGb = $gb
+        } elseif (-not $primaryGpu -and $g -notmatch 'Microsoft Basic') {
+            $primaryGpu = $g
+        }
+    }
+
+    $warnings = New-Object System.Collections.Generic.List[string]
+    if ($commitLimitGb -gt 0 -and $commitLimitGb -lt 56) {
+        [void]$warnings.Add("Commit ${commitLimitGb}GB < 56GB: set 32-48GB SSD Page File")
+    }
+    if ($ramGb -gt 0 -and $ramGb -lt 20) {
+        [void]$warnings.Add("Low-RAM mode (${ramGb}GB)")
+    }
+    if ($primaryVramGb -gt 0 -and $primaryVramGb -le 4.5) {
+        [void]$warnings.Add("4GB VRAM safe limits applied")
+    }
+
+    $gpuLabel = if ($primaryGpu) {
+        if ($primaryVramGb -gt 0) { "$primaryGpu (${primaryVramGb} GB)" } else { $primaryGpu }
+    } else {
+        'Unknown GPU'
+    }
+    $igpuLabel = if ($hasIntelIgpu -and $hasDiscreteGpu) { 'Intel iGPU: Ready' } elseif ($hasIntelIgpu) { 'Intel GPU (Single)' } else { 'Intel iGPU: None' }
+    $ramLabel = if ($ramGb -gt 0) { "${ramGb} GB RAM" } else { 'RAM Unknown' }
+    $commitLabel = if ($commitLimitGb -gt 0) { "Commit ${commitLimitGb} GB" } else { 'Commit Unknown' }
+    $summary = "Hardware: $gpuLabel  |  $ramLabel ($commitLabel)  |  $cpuCores Threads  |  $igpuLabel"
+    if ($warnings.Count -gt 0) {
+        $summary += "  |  Tip: " + ($warnings -join '; ')
+    }
+
+    return [pscustomobject]@{
+        CpuCores       = $cpuCores
+        RamGb          = $ramGb
+        CommitLimitGb  = $commitLimitGb
+        PageFileGb     = $pageFileGb
+        PrimaryGpu     = $primaryGpu
+        PrimaryVramGb  = $primaryVramGb
+        HasIntelIgpu   = $hasIntelIgpu
+        HasDiscreteGpu = $hasDiscreteGpu
+        HasWarning     = ($warnings.Count -gt 0)
+        SummaryText    = $summary
+    }
+}
+
+$script:hwProfile = Get-HardwareProfile
+
+function Get-SystemPrerequisites($hw) {
+    $items = New-Object System.Collections.Generic.List[string]
+    $critical = 0
+    $warns = 0
+
+    $winBuild = 0
+    $winVer = ''
+    try {
+        $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        [void][int]::TryParse([string]$cv.CurrentBuildNumber, [ref]$winBuild)
+        $winVer = [string]$cv.DisplayVersion
+    } catch { }
+    if ($winBuild -ge 22000) {
+        [void]$items.Add("[OK]   Windows 11 x64 (Build $winBuild $winVer) - Native D3D12 SM 6.6 supported")
+    } elseif ($winBuild -gt 0) {
+        $warns++
+        [void]$items.Add("[WARN] Windows Build $winBuild ($winVer) - Windows 11 (22000+) is recommended for in-box D3D12 SM 6.6")
+    } else {
+        $warns++
+        [void]$items.Add("[WARN] Windows version could not be queried")
+    }
+
+    $hasAvx2 = $true
+    try { $hasAvx2 = [SimMemoryInfo]::HasAvx2() } catch { $hasAvx2 = $false }
+    if ($hasAvx2) {
+        [void]$items.Add("[OK]   CPU AVX2 instruction set supported ($($hw.CpuCores) logical threads)")
+    } else {
+        $critical++
+        [void]$items.Add("[MISSING] CPU AVX2 instruction set NOT detected (required for Xbox Series x64 code)")
+    }
+
+    $sys32 = Join-Path $env:SystemRoot 'System32'
+    $vc140 = Test-Path -LiteralPath (Join-Path $sys32 'vcruntime140.dll') -PathType Leaf
+    $vc140_1 = Test-Path -LiteralPath (Join-Path $sys32 'vcruntime140_1.dll') -PathType Leaf
+    if ($vc140 -and $vc140_1) {
+        [void]$items.Add("[OK]   Microsoft Visual C++ 2015-2022 Redistributable (x64) installed")
+    } else {
+        $critical++
+        [void]$items.Add("[MISSING] Visual C++ 2015-2022 Redistributable (x64) - Install official vc_redist.x64.exe from Microsoft")
+    }
+
+    $dxRequired = @('d3d12.dll','dxgi.dll','d3dcompiler_47.dll','xinput1_4.dll')
+    $dxMissing = @($dxRequired | Where-Object { -not (Test-Path -LiteralPath (Join-Path $sys32 $_) -PathType Leaf) })
+    if ($dxMissing.Count -eq 0) {
+        [void]$items.Add("[OK]   DirectX 12 & Shader Compiler DLLs ready (d3d12, dxgi, d3dcompiler_47, xinput1_4)")
+    } else {
+        $critical++
+        [void]$items.Add("[MISSING] System DirectX DLL(s): $($dxMissing -join ', ') - Run Windows Update or DirectX End-User Runtime")
+    }
+
+    if ($hw.PrimaryGpu) {
+        $tier = if ($hw.PrimaryVramGb -gt 0 -and $hw.PrimaryVramGb -le 4.5) { '4 GB Safe Profile' } elseif ($hw.PrimaryVramGb -gt 8.5) { 'High VRAM (12+ GB)' } else { '8 GB Profile' }
+        [void]$items.Add("[OK]   GPU: $($hw.PrimaryGpu) ($($hw.PrimaryVramGb) GB VRAM -> $tier)")
+    } else {
+        $warns++
+        [void]$items.Add("[WARN] No hardware GPU detected - make sure latest AMD Adrenalin / NVIDIA Game Ready drivers are installed")
+    }
+
+    if ($hw.CommitLimitGb -ge 56) {
+        [void]$items.Add("[OK]   Memory & Page File: $($hw.RamGb) GB RAM + $($hw.PageFileGb) GB Page File = $($hw.CommitLimitGb) GB Commit")
+    } elseif ($hw.CommitLimitGb -gt 0) {
+        $warns++
+        [void]$items.Add("[WARN] Commit Limit is $($hw.CommitLimitGb) GB (RAM $($hw.RamGb) GB + PageFile $($hw.PageFileGb) GB) - Recommend >= 56 GB on fastest SSD!")
+    }
+
+    if ($hw.HasIntelIgpu -and $hw.HasDiscreteGpu) {
+        [void]$items.Add("[OK]   Dual-GPU Intel iGPU active (2x/3x Frame Generation supported)")
+    } elseif ($hw.HasIntelIgpu) {
+        [void]$items.Add("[OK]   Single Intel GPU mode (Frame Generation set to Off)")
+    } else {
+        [void]$items.Add("[OK]   Single-GPU mode (no secondary Intel iGPU; Native presets active)")
+    }
+
+    $cacheRoot = Join-Path $env:LOCALAPPDATA 'victory\cache'
+    $shaderDir = Join-Path $cacheRoot 'shaders'
+    $shaderDirDisplay = '%LOCALAPPDATA%\victory\cache\shaders'
+    $shaderCount = 0
+    try {
+        if (Test-Path -LiteralPath $shaderDir -PathType Container) {
+            $shaderCount = (Get-ChildItem -LiteralPath $shaderDir -File -ErrorAction SilentlyContinue | Measure-Object).Count
+        }
+    } catch { }
+    [void]$items.Add("[INFO] Shader Disk Cache: $shaderDirDisplay ($shaderCount files)")
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("=== SYSTEM CHECK ===")
+    foreach ($line in $items) { [void]$sb.AppendLine($line) }
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("=== REQUIREMENTS ===")
+    [void]$sb.AppendLine("1. Windows 11 x64 with latest AMD or NVIDIA GPU drivers (Direct3D 12 Shader Model 6.6).")
+    [void]$sb.AppendLine("2. x86-64 CPU with AVX2 support.")
+    [void]$sb.AppendLine("3. Microsoft Visual C++ 2015-2022 Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("=== WINDOWS PAGE FILE SETUP (FASTEST SSD) ===")
+    [void]$sb.AppendLine("Large world streaming and driver pipelines require sufficient Windows virtual commit.")
+    [void]$sb.AppendLine("Configure a custom Page File on your fastest NVMe or SATA SSD:")
+    [void]$sb.AppendLine(" - Click 'Open Virtual Memory Settings' below -> Advanced -> Performance Settings -> Advanced -> Virtual memory -> Change")
+    [void]$sb.AppendLine(" - Uncheck 'Automatically manage paging file size for all drives'")
+    [void]$sb.AppendLine(" - Select your fastest SSD -> Custom size:")
+    [void]$sb.AppendLine("   * 16 GB RAM PCs  : Initial 49152 MB (48 GB) | Maximum 65536 MB (64 GB)")
+    [void]$sb.AppendLine("   * 24 GB RAM PCs  : Initial 32768 MB (32 GB) | Maximum 49152 MB (48 GB)")
+    [void]$sb.AppendLine("   * 32 GB+ RAM PCs : Initial 32768 MB (32 GB) | Maximum 49152 MB (48 GB)")
+    [void]$sb.AppendLine(" - Click Set -> OK -> Restart PC once.")
+
+    return [pscustomobject]@{
+        Items           = $items
+        MissingCritical = $critical
+        WarningCount    = $warns
+        HasAvx2         = $hasAvx2
+        WinBuild        = $winBuild
+        ShaderDir       = $shaderDirDisplay
+        ReportText      = $sb.ToString()
+    }
+}
+
+$script:prereqReport = Get-SystemPrerequisites $script:hwProfile
+
+function Resolve-GameExecutable([string]$folderPath, [string]$explicitExe) {
+    if ($explicitExe -and (Test-Path -LiteralPath $explicitExe -PathType Leaf)) {
+        if (-not $folderPath -or ((Split-Path -Parent $explicitExe) -eq $folderPath)) {
+            return $explicitExe
+        }
+    }
+    if (-not $folderPath -or -not (Test-Path -LiteralPath $folderPath -PathType Container)) {
+        return ''
+    }
+    $preferred = Join-Path $folderPath 'game_scarlett_master.exe'
+    if (Test-Path -LiteralPath $preferred -PathType Leaf) {
+        return $preferred
+    }
+    $candidates = Get-ChildItem -LiteralPath $folderPath -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch '^(Crash|Unins|Setup|Redist|dxsetup)' } |
+        Sort-Object Length -Descending
+    if ($candidates -and $candidates.Count -gt 0) {
+        return $candidates[0].FullName
+    }
+    return ''
+}
+
+function Get-DefaultSettings {
+    $hw = $script:hwProfile
+
+    # VRAM-adaptive defaults (8GB cards keep exact proven v1 profile; 4GB cards use safer limits)
+    $renderScale = 'Auto (67%)'
+    $poolBlockMb = '16'
+    $l0MaxMb = '4096'
+    $texCap = 'Auto (Default)'
+    if ($hw.PrimaryVramGb -gt 0 -and $hw.PrimaryVramGb -le 4.5) {
+        $renderScale = '0.5'
+        $poolBlockMb = '8'
+        $l0MaxMb = '2048'
+        $texCap = '512 (4GB VRAM Safe)'
+    } elseif ($hw.PrimaryVramGb -gt 8.5) {
+        $poolBlockMb = '32'
+    }
+
+    # RAM-adaptive L0 shared overflow clamp to prevent out-of-memory crashes on 16GB/24GB PCs
+    if ($hw.RamGb -gt 0 -and $hw.RamGb -le 18) {
+        $l0MaxMb = '1536'
+    } elseif ($hw.RamGb -gt 18 -and $hw.RamGb -le 26) {
+        if ([int]$l0MaxMb -gt 2560) { $l0MaxMb = '2560' }
+    }
+
+    # Dual-GPU Intel iGPU Frame Gen only when both a discrete GPU and an Intel iGPU exist
+    $igpuFg = if ($hw.HasIntelIgpu -and $hw.HasDiscreteGpu) { '2x (Intel iGPU)' } else { 'Off' }
+
+    return [ordered]@{
+        GameDir         = ''
+        GameExe         = ''
+        Adapter         = 'Auto (Primary GPU)'
+        Console         = 'series-s'
+        Output          = '1280x720'
+        RenderScale     = $renderScale
+        Upscaler        = '6 (FSR)'
+        IgpuFg          = $igpuFg
+        TexCap          = $texCap
+        MeshBatch       = '8'
+        PoolBlockMb     = $poolBlockMb
+        L0MaxMb         = $l0MaxMb
+        Ambient         = '0.6'
+        PlacedOrder     = $true
+        TexturePool     = $true
+        FastMode        = $true
+        CpuHighPools    = ($hw.CpuCores -ge 16)
+        ShowPanel       = $true
+        SaveLog         = $false
+        ExtraEnv        = ''
+    }
+}
+
+function Load-LauncherSettings {
+    $defaults = Get-DefaultSettings
+    if (Test-Path -LiteralPath $SettingsPath) {
+        try {
+            $loaded = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($k in @($defaults.Keys)) {
+                if ($null -ne $loaded.PSObject.Properties[$k]) {
+                    $defaults[$k] = $loaded.$k
+                }
+            }
+        } catch { }
+    }
+    if ($defaults['Ambient'] -eq 'constant:0.8' -or [string]::IsNullOrWhiteSpace([string]$defaults['Ambient'])) {
+        $defaults['Ambient'] = '0.6'
+    }
+    if ($defaults['RenderScale'] -eq '0.4' -or $defaults['RenderScale'] -eq '0.45') {
+        $defaults['RenderScale'] = 'Auto (67%)'
+    } else {
+        $parsedScale = 0.0
+        if ([double]::TryParse([string]$defaults['RenderScale'], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedScale) -and $parsedScale -lt 0.5) {
+            $defaults['RenderScale'] = 'Auto (67%)'
+        }
+    }
+    return $defaults
+}
+
+$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="SimLauncher"
+        Width="980" Height="820" MinWidth="820" MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        Background="#0F141E" Foreground="#E6EDF3" FontFamily="Segoe UI">
+    <Window.Resources>
+        <Style TargetType="GroupBox">
+            <Setter Property="Foreground" Value="#8BB9FE"/>
+            <Setter Property="BorderBrush" Value="#263248"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Margin" Value="0,0,0,10"/>
+            <Setter Property="Padding" Value="10"/>
+            <Setter Property="Background" Value="#151C2A"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="#0B0F17"/>
+            <Setter Property="Foreground" Value="#E6EDF3"/>
+            <Setter Property="BorderBrush" Value="#2D3B55"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="6,4"/>
+            <Setter Property="CaretBrush" Value="#E6EDF3"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Background" Value="#0B0F17"/>
+            <Setter Property="Foreground" Value="#0B0F17"/>
+            <Setter Property="BorderBrush" Value="#2D3B55"/>
+            <Setter Property="Padding" Value="6,4"/>
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#E6EDF3"/>
+            <Setter Property="Margin" Value="0,4,16,4"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#243047"/>
+            <Setter Property="Foreground" Value="#E6EDF3"/>
+            <Setter Property="BorderBrush" Value="#36486B"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+        <Style TargetType="TextBlock">
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,10">
+            <StackPanel Orientation="Vertical" DockPanel.Dock="Left">
+                <TextBlock Text="SimLauncher" FontSize="22" FontWeight="Bold" Foreground="#F0F6FC"/>
+                <TextBlock Name="TxtCoreStatus" Text="Checking runtime..." FontSize="12" Foreground="#9FB0C7" Margin="0,2,0,0"/>
+                <TextBlock Name="TxtHardwareSummary" Text="Inspecting hardware..." FontSize="11.5" Foreground="#8BB9FE" Margin="0,2,0,0"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                <Button Name="BtnSystemCheck" Content="System Check &amp; Guide" Background="#1F3556" BorderBrush="#388BFD" Margin="0,0,8,0" ToolTip="Check Windows, AVX2, VC++, DirectX, GPU, RAM, SSD Page File, and open Virtual Memory settings"/>
+                <Button Name="BtnAutoDetect" Content="Auto-Detect PC" Margin="0,0,8,0" ToolTip="Apply optimal settings for this PC hardware"/>
+                <Button Name="BtnSaveSettings" Content="Save Settings" Margin="0,0,8,0"/>
+                <Button Name="BtnOpenFolder" Content="Open Launcher Folder"/>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Presets -->
+        <Border Grid.Row="1" Background="#151C2A" BorderBrush="#263248" BorderThickness="1" CornerRadius="4" Padding="10" Margin="0,0,0,10">
+            <DockPanel>
+                <TextBlock Text="Quick Presets:" FontWeight="SemiBold" Foreground="#8BB9FE" Margin="0,0,12,0" DockPanel.Dock="Left"/>
+                <WrapPanel>
+                    <Button Name="BtnPreset2xFg" Content="iGPU 2x FG (Crisp 67%)" Margin="0,0,8,0" Background="#1D3B2F" BorderBrush="#2EA043"/>
+                    <Button Name="BtnPreset3xFg" Content="iGPU 3x FG (Crisp 67%)" Margin="0,0,8,0" Background="#1C2D4A" BorderBrush="#388BFD"/>
+                    <Button Name="BtnPresetCrisp" Content="Native Crisp (67%)" Margin="0,0,8,0" Background="#3B2A1E" BorderBrush="#D29922"/>
+                    <Button Name="BtnPresetFast" Content="Native Fast (0.5x)" Margin="0,0,8,0"/>
+                </WrapPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Settings Form -->
+        <ScrollViewer Grid.Row="2" MaxHeight="430" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <GroupBox Header="Game Location">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="120"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="125"/>
+                            <ColumnDefinition Width="95"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="6"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Game Folder:"/>
+                        <TextBox Grid.Row="0" Grid.Column="1" Name="TxtGameDir" Margin="0,0,8,0" ToolTip="Select the folder containing your game files"/>
+                        <Button Grid.Row="0" Grid.Column="2" Name="BtnBrowseDir" Content="Browse Folder..." Margin="0,0,8,0"/>
+                        <Button Grid.Row="0" Grid.Column="3" Name="BtnPickExe" Content="Pick .exe..."/>
+
+                        <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Name="TxtGameDetected" Text="Select your game folder and click PLAY" FontSize="12" Foreground="#D29922"/>
+                    </Grid>
+                </GroupBox>
+
+                <GroupBox Header="Display, GPU and Memory Settings">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="155"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="18"/>
+                            <ColumnDefinition Width="160"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="Primary GPU Adapter:"/>
+                        <ComboBox Grid.Row="0" Grid.Column="1" Name="CmbAdapter" IsEditable="True"/>
+                        <TextBlock Grid.Row="0" Grid.Column="3" Text="Console Profile:"/>
+                        <ComboBox Grid.Row="0" Grid.Column="4" Name="CmbConsole">
+                            <ComboBoxItem Content="series-s"/>
+                            <ComboBoxItem Content="series-x"/>
+                        </ComboBox>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="Output Resolution:"/>
+                        <ComboBox Grid.Row="2" Grid.Column="1" Name="CmbOutput">
+                            <ComboBoxItem Content="1280x720"/>
+                            <ComboBoxItem Content="1664x936"/>
+                            <ComboBoxItem Content="1920x1080"/>
+                            <ComboBoxItem Content="2560x1440"/>
+                        </ComboBox>
+                        <TextBlock Grid.Row="2" Grid.Column="3" Text="Internal Render Scale:"/>
+                        <ComboBox Grid.Row="2" Grid.Column="4" Name="CmbRenderScale">
+                            <ComboBoxItem Content="Auto (67%)"/>
+                            <ComboBoxItem Content="0.5"/>
+                            <ComboBoxItem Content="0.6"/>
+                            <ComboBoxItem Content="0.67"/>
+                            <ComboBoxItem Content="0.75"/>
+                            <ComboBoxItem Content="0.85"/>
+                            <ComboBoxItem Content="1.0"/>
+                        </ComboBox>
+
+                        <TextBlock Grid.Row="4" Grid.Column="0" Text="Dual-GPU Intel iGPU FG:"/>
+                        <ComboBox Grid.Row="4" Grid.Column="1" Name="CmbIgpuFg">
+                            <ComboBoxItem Content="Off"/>
+                            <ComboBoxItem Content="2x (Intel iGPU)"/>
+                            <ComboBoxItem Content="3x (Intel iGPU)"/>
+                        </ComboBox>
+                        <TextBlock Grid.Row="4" Grid.Column="3" Text="Upscaler:"/>
+                        <ComboBox Grid.Row="4" Grid.Column="4" Name="CmbUpscaler">
+                            <ComboBoxItem Content="6 (FSR)"/>
+                            <ComboBoxItem Content="7"/>
+                            <ComboBoxItem Content="Off"/>
+                        </ComboBox>
+
+                        <TextBlock Grid.Row="6" Grid.Column="0" Text="Texture VRAM Cap:"/>
+                        <ComboBox Grid.Row="6" Grid.Column="1" Name="CmbTexCap">
+                            <ComboBoxItem Content="Auto (Default)"/>
+                            <ComboBoxItem Content="512 (4GB VRAM Safe)"/>
+                            <ComboBoxItem Content="1024 (High Detail)"/>
+                            <ComboBoxItem Content="256 (Max VRAM Save)"/>
+                            <ComboBoxItem Content="Uncapped"/>
+                        </ComboBox>
+                        <TextBlock Grid.Row="6" Grid.Column="3" Text="Texture Pool Block (MB):"/>
+                        <ComboBox Grid.Row="6" Grid.Column="4" Name="CmbPoolBlock">
+                            <ComboBoxItem Content="8"/>
+                            <ComboBoxItem Content="16"/>
+                            <ComboBoxItem Content="32"/>
+                            <ComboBoxItem Content="64"/>
+                        </ComboBox>
+
+                        <TextBlock Grid.Row="8" Grid.Column="0" Text="Mesh Batch Size (1-16):"/>
+                        <TextBox Grid.Row="8" Grid.Column="1" Name="TxtMeshBatch"/>
+                        <TextBlock Grid.Row="8" Grid.Column="3" Text="L0 Overflow Max (MB):"/>
+                        <TextBox Grid.Row="8" Grid.Column="4" Name="TxtL0Max"/>
+
+                        <TextBlock Grid.Row="10" Grid.Column="0" Text="Ambient Light:"/>
+                        <TextBox Grid.Row="10" Grid.Column="1" Name="TxtAmbient"/>
+                    </Grid>
+                </GroupBox>
+
+                <GroupBox Header="Performance and HUD Options">
+                    <StackPanel>
+                        <WrapPanel>
+                            <CheckBox Name="ChkPlacedOrder" Content="Placed Order Sync Optimization"/>
+                            <CheckBox Name="ChkTexturePool" Content="Texture Pool"/>
+                            <CheckBox Name="ChkFastMode" Content="Fast Command Submission"/>
+                            <CheckBox Name="ChkCpuHighPools" Content="High-Core Thread Pools (16+ threads)"/>
+                            <CheckBox Name="ChkPanel" Content="Show Compact Glass HUD (F3)"/>
+                            <CheckBox Name="ChkSaveLog" Content="Save Log File"/>
+                        </WrapPanel>
+                        <Grid Margin="0,6,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="155"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Extra Env (KEY=VAL):"/>
+                            <TextBox Grid.Column="1" Name="TxtExtraEnv" AcceptsReturn="True" Height="40" VerticalScrollBarVisibility="Auto" ToolTip="Optional KEY=VALUE overrides, one per line"/>
+                        </Grid>
+                    </StackPanel>
+                </GroupBox>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Log Viewer -->
+        <GroupBox Grid.Row="3" Header="Live Output">
+            <TextBox Name="TxtLog" IsReadOnly="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                     FontFamily="Consolas" FontSize="11.5" Background="#090D14" Foreground="#C9D1D9" TextWrapping="NoWrap"/>
+        </GroupBox>
+
+        <!-- Bottom Action Bar -->
+        <DockPanel Grid.Row="4" Margin="0,4,0,0">
+            <TextBlock Name="TxtRunState" Text="Idle" Foreground="#9FB0C7" DockPanel.Dock="Left" FontWeight="SemiBold"/>
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                <Button Name="BtnClearLog" Content="Clear Log" Margin="0,0,8,0"/>
+                <Button Name="BtnPrepare" Content="Prepare Shaders" Background="#1F3556" BorderBrush="#388BFD" FontWeight="SemiBold" Margin="0,0,8,0"
+                        ToolTip="Optional one-time offline shader translation before pressing PLAY"/>
+                <Button Name="BtnStop" Content="STOP" IsEnabled="False" Background="#6E2026" BorderBrush="#F85149" FontWeight="Bold" Width="100" Margin="0,0,8,0"/>
+                <Button Name="BtnPlay" Content="PLAY" Background="#238636" BorderBrush="#2EA043" FontWeight="Bold" FontSize="15" Width="150"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>
+'@
+
+$reader = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
+$window = [Windows.Markup.XamlReader]::Load($reader)
+
+if ($SelfTest) {
+    if (Test-ValidDirectory '') { throw "Test-ValidDirectory failed on empty path" }
+    if ($script:hwProfile.RamGb -le 0 -or $script:hwProfile.CommitLimitGb -le 0) {
+        throw "SimMemoryInfo returned invalid memory values: RAM=$($script:hwProfile.RamGb), Commit=$($script:hwProfile.CommitLimitGb)"
+    }
+    if (-not $script:prereqReport -or $script:prereqReport.Items.Count -lt 5) {
+        throw "Get-SystemPrerequisites returned incomplete report"
+    }
+    Write-Output "XAML_OK"
+    Write-Output "HW_MEM_OK RAM=$($script:hwProfile.RamGb)GB Commit=$($script:hwProfile.CommitLimitGb)GB PrimaryGpu=$($script:hwProfile.PrimaryGpu)($($script:hwProfile.PrimaryVramGb)GB)"
+    Write-Output "PREREQ_OK Critical=$($script:prereqReport.MissingCritical) Warn=$($script:prereqReport.WarningCount) AVX2=$($script:prereqReport.HasAvx2) WinBuild=$($script:prereqReport.WinBuild)"
+    exit 0
+}
+
+$window.Dispatcher.Add_UnhandledException({
+    param($s, $e)
+    $e.Handled = $true
+    [System.Windows.MessageBox]::Show("Unexpected UI error: $($e.Exception.Message)", "SimLauncher Error", 'OK', 'Error') | Out-Null
+})
+
+$ctrl = @{}
+foreach ($name in @(
+    'TxtCoreStatus','TxtHardwareSummary','BtnSystemCheck','BtnAutoDetect','BtnSaveSettings','BtnOpenFolder',
+    'BtnPreset2xFg','BtnPreset3xFg','BtnPresetCrisp','BtnPresetFast',
+    'TxtGameDir','BtnBrowseDir','BtnPickExe','TxtGameDetected',
+    'CmbAdapter','CmbConsole','CmbOutput','CmbRenderScale','CmbIgpuFg','CmbUpscaler',
+    'CmbTexCap','TxtMeshBatch','CmbPoolBlock','TxtL0Max','TxtAmbient',
+    'ChkPlacedOrder','ChkTexturePool','ChkFastMode','ChkCpuHighPools','ChkPanel','ChkSaveLog',
+    'TxtExtraEnv','TxtLog','TxtRunState','BtnClearLog','BtnPrepare','BtnStop','BtnPlay'
+)) {
+    $ctrl[$name] = $window.FindName($name)
+}
+
+[void]$ctrl.CmbAdapter.Items.Add('Auto (Primary GPU)')
+foreach ($gpu in (Get-DetectedGpus)) {
+    [void]$ctrl.CmbAdapter.Items.Add($gpu)
+}
+
+$ctrl.TxtHardwareSummary.Text = $script:hwProfile.SummaryText
+if ($script:prereqReport.MissingCritical -gt 0) {
+    $ctrl.TxtHardwareSummary.Text += "  |  MISSING PREREQUISITES ($($script:prereqReport.MissingCritical)) - Click 'System Check & Guide'!"
+    $ctrl.TxtHardwareSummary.Foreground = [System.Windows.Media.Brushes]::OrangeRed
+} elseif ($script:hwProfile.HasWarning -or $script:prereqReport.WarningCount -gt 0) {
+    $ctrl.TxtHardwareSummary.Foreground = [System.Windows.Media.Brushes]::Orange
+} else {
+    $ctrl.TxtHardwareSummary.Foreground = [System.Windows.Media.SolidColorBrush]([System.Windows.Media.ColorConverter]::ConvertFromString('#8BB9FE'))
+}
+
+function Set-ComboByText([System.Windows.Controls.ComboBox]$cmb, [string]$text) {
+    foreach ($item in $cmb.Items) {
+        $val = if ($item -is [System.Windows.Controls.ComboBoxItem]) { [string]$item.Content } else { [string]$item }
+        if ($val -eq $text) {
+            $cmb.SelectedItem = $item
+            return
+        }
+    }
+    if ($cmb.IsEditable -and $text) {
+        $cmb.Text = $text
+        return
+    }
+    if ($cmb.Items.Count -gt 0) { $cmb.SelectedIndex = 0 }
+}
+
+function Get-ComboText([System.Windows.Controls.ComboBox]$cmb) {
+    if ($cmb.IsEditable) { return $cmb.Text.Trim() }
+    if ($null -ne $cmb.SelectedItem) {
+        if ($cmb.SelectedItem -is [System.Windows.Controls.ComboBoxItem]) {
+            return [string]$cmb.SelectedItem.Content
+        }
+        return [string]$cmb.SelectedItem
+    }
+    return ''
+}
+
+$script:selectedExe = ''
+
+function Update-GameStatus {
+    $dir = $ctrl.TxtGameDir.Text.Trim()
+    $resolved = Resolve-GameExecutable $dir $script:selectedExe
+    $script:selectedExe = $resolved
+    if ($resolved -and (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+        $ctrl.TxtGameDetected.Text = "Ready: $(Split-Path -Leaf $resolved)"
+        $ctrl.TxtGameDetected.Foreground = [System.Windows.Media.Brushes]::LightGreen
+    } else {
+        $ctrl.TxtGameDetected.Text = 'Select your game folder and click PLAY'
+        $ctrl.TxtGameDetected.Foreground = [System.Windows.Media.Brushes]::Orange
+    }
+}
+
+function Update-CoreStatus {
+    if (Test-Path -LiteralPath $CoreExe -PathType Leaf) {
+        $stamp = (Get-Item -LiteralPath $CoreExe).LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+        $ctrl.TxtCoreStatus.Text = "Runtime ready ($stamp)  |  Pick your game folder and click PLAY"
+    } else {
+        $ctrl.TxtCoreStatus.Text = "Missing runtime binary: $CoreExe"
+    }
+}
+
+function Apply-SettingsToUI($s) {
+    $ctrl.TxtGameDir.Text    = [string]$s.GameDir
+    $script:selectedExe      = [string]$s.GameExe
+    if (-not $ctrl.TxtGameDir.Text -and $script:selectedExe -and (Test-Path -LiteralPath $script:selectedExe)) {
+        $ctrl.TxtGameDir.Text = Split-Path -Parent $script:selectedExe
+    }
+    Set-ComboByText $ctrl.CmbAdapter     ([string]$s.Adapter)
+    Set-ComboByText $ctrl.CmbConsole     ([string]$s.Console)
+    Set-ComboByText $ctrl.CmbOutput      ([string]$s.Output)
+    Set-ComboByText $ctrl.CmbRenderScale ([string]$s.RenderScale)
+    Set-ComboByText $ctrl.CmbIgpuFg      ([string]$s.IgpuFg)
+    Set-ComboByText $ctrl.CmbUpscaler    ([string]$s.Upscaler)
+    Set-ComboByText $ctrl.CmbTexCap      ([string]$s.TexCap)
+    $ctrl.TxtMeshBatch.Text  = [string]$s.MeshBatch
+    Set-ComboByText $ctrl.CmbPoolBlock   ([string]$s.PoolBlockMb)
+    $ctrl.TxtL0Max.Text      = [string]$s.L0MaxMb
+    $ctrl.TxtAmbient.Text    = [string]$s.Ambient
+    $ctrl.ChkPlacedOrder.IsChecked   = [bool]$s.PlacedOrder
+    $ctrl.ChkTexturePool.IsChecked   = [bool]$s.TexturePool
+    $ctrl.ChkFastMode.IsChecked      = [bool]$s.FastMode
+    $ctrl.ChkCpuHighPools.IsChecked  = [bool]$s.CpuHighPools
+    $ctrl.ChkPanel.IsChecked         = [bool]$s.ShowPanel
+    $ctrl.ChkSaveLog.IsChecked       = [bool]$s.SaveLog
+    $ctrl.TxtExtraEnv.Text           = [string]$s.ExtraEnv
+    Update-GameStatus
+}
+
+function Read-SettingsFromUI {
+    $dir = $ctrl.TxtGameDir.Text.Trim()
+    $exe = Resolve-GameExecutable $dir $script:selectedExe
+    return [ordered]@{
+        GameDir      = $dir
+        GameExe      = $exe
+        Adapter      = Get-ComboText $ctrl.CmbAdapter
+        Console      = Get-ComboText $ctrl.CmbConsole
+        Output       = Get-ComboText $ctrl.CmbOutput
+        RenderScale  = Get-ComboText $ctrl.CmbRenderScale
+        IgpuFg       = Get-ComboText $ctrl.CmbIgpuFg
+        Upscaler     = Get-ComboText $ctrl.CmbUpscaler
+        TexCap       = Get-ComboText $ctrl.CmbTexCap
+        MeshBatch    = $ctrl.TxtMeshBatch.Text.Trim()
+        PoolBlockMb  = Get-ComboText $ctrl.CmbPoolBlock
+        L0MaxMb      = $ctrl.TxtL0Max.Text.Trim()
+        Ambient      = $ctrl.TxtAmbient.Text.Trim()
+        PlacedOrder  = [bool]$ctrl.ChkPlacedOrder.IsChecked
+        TexturePool  = [bool]$ctrl.ChkTexturePool.IsChecked
+        FastMode     = [bool]$ctrl.ChkFastMode.IsChecked
+        CpuHighPools = [bool]$ctrl.ChkCpuHighPools.IsChecked
+        ShowPanel    = [bool]$ctrl.ChkPanel.IsChecked
+        SaveLog      = [bool]$ctrl.ChkSaveLog.IsChecked
+        ExtraEnv     = $ctrl.TxtExtraEnv.Text
+    }
+}
+
+function Save-SettingsFromUI {
+    $data = Read-SettingsFromUI
+    $data | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $SettingsPath -Encoding UTF8
+    return $data
+}
+
+function Append-LogLine([string]$line) {
+    $ctrl.TxtLog.AppendText("$line`r`n")
+    if ($ctrl.TxtLog.Text.Length -gt 200000) {
+        $ctrl.TxtLog.Text = $ctrl.TxtLog.Text.Substring($ctrl.TxtLog.Text.Length - 150000)
+    }
+    $ctrl.TxtLog.ScrollToEnd()
+}
+
+$script:runner = $null
+$timer = New-Object System.Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromMilliseconds(150)
+$timer.Add_Tick({
+    if ($null -eq $script:runner) { return }
+    $msg = $null
+    $batch = 0
+    while ($batch -lt 80 -and $script:runner.Lines.TryDequeue([ref]$msg)) {
+        Append-LogLine $msg
+        $batch++
+    }
+    if ($script:runner.Process.HasExited) {
+        while ($script:runner.Lines.TryDequeue([ref]$msg)) {
+            Append-LogLine $msg
+        }
+        $code = $script:runner.Process.ExitCode
+        $script:runner.Dispose()
+        $script:runner = $null
+        $timer.Stop()
+        $ctrl.BtnPlay.IsEnabled = $true
+        $ctrl.BtnPrepare.IsEnabled = $true
+        $ctrl.BtnStop.IsEnabled = $false
+        $ctrl.TxtRunState.Text = "Exited (code $code)"
+        Append-LogLine "=== Session ended (code $code) ==="
+    }
+})
+
+$initial = Load-LauncherSettings
+Apply-SettingsToUI $initial
+Update-CoreStatus
+
+Append-LogLine "=== System Readiness Summary (click 'System Check & Guide' for full checklist & SSD Page File steps) ==="
+foreach ($line in $script:prereqReport.Items) {
+    if ($line -match '^\[(MISSING|WARN)\]') {
+        Append-LogLine $line
+    }
+}
+if ($script:prereqReport.MissingCritical -eq 0 -and $script:prereqReport.WarningCount -eq 0) {
+    Append-LogLine "[OK] All prerequisites ready (Windows 11, AVX2, VC++ x64, D3D12, Commit $($script:hwProfile.CommitLimitGb) GB)."
+}
+Append-LogLine "Shader cache path (SSD/Disk): $($script:prereqReport.ShaderDir)"
+
+function Show-SystemGuideDialog {
+    $dlgXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="SimLauncher - System Check &amp; Setup Guide"
+        Width="780" Height="620" MinWidth="640" MinHeight="480"
+        WindowStartupLocation="CenterOwner"
+        Background="#0F141E" Foreground="#E6EDF3" FontFamily="Segoe UI">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Grid.Row="0" Text="System Check, Prerequisites &amp; Memory / Shader Guide" FontSize="17" FontWeight="Bold" Foreground="#F0F6FC" Margin="0,0,0,10"/>
+        <TextBox Grid.Row="1" Name="TxtGuide" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                 FontFamily="Consolas" FontSize="12" Background="#090D14" Foreground="#D2DCE8" BorderBrush="#263248" Padding="10"/>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Name="BtnOpenPageFile" Content="Open Virtual Memory Settings (sysdm.cpl)" Background="#1D3B2F" BorderBrush="#2EA043" Foreground="#E6EDF3" Padding="12,6" Margin="0,0,8,0"/>
+            <Button Name="BtnCloseGuide" Content="Close" Background="#243047" BorderBrush="#36486B" Foreground="#E6EDF3" Padding="16,6"/>
+        </StackPanel>
+    </Grid>
+</Window>
+'@
+    $r = New-Object System.Xml.XmlNodeReader ([xml]$dlgXaml)
+    $dlg = [Windows.Markup.XamlReader]::Load($r)
+    $dlg.Owner = $window
+    $txt = $dlg.FindName('TxtGuide')
+    $txt.Text = $script:prereqReport.ReportText
+    $dlg.FindName('BtnOpenPageFile').Add_Click({
+        try {
+            Start-Process 'control.exe' 'sysdm.cpl,,3'
+        } catch {
+            [System.Windows.MessageBox]::Show("Open Win+R -> type 'sysdm.cpl' -> Advanced -> Performance Settings -> Advanced -> Virtual Memory.", "Virtual Memory", 'OK', 'Information') | Out-Null
+        }
+    })
+    $dlg.FindName('BtnCloseGuide').Add_Click({ $dlg.Close() })
+    [void]$dlg.ShowDialog()
+}
+
+$ctrl.BtnSystemCheck.Add_Click({ Show-SystemGuideDialog })
+
+$ctrl.TxtGameDir.Add_TextChanged({ Update-GameStatus })
+
+$ctrl.BtnBrowseDir.Add_Click({
+    try {
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = 'Select your game folder'
+        if (Test-ValidDirectory $ctrl.TxtGameDir.Text) {
+            $dlg.SelectedPath = $ctrl.TxtGameDir.Text.Trim()
+        }
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $script:selectedExe = ''
+            $ctrl.TxtGameDir.Text = $dlg.SelectedPath
+            Update-GameStatus
+            [void](Save-SettingsFromUI)
+        }
+    } catch {
+        [System.Windows.MessageBox]::Show("Unable to open Folder Browser ($($_.Exception.Message)). Try Pick .exe... or paste your game path directly.", "Browse Error", 'OK', 'Error') | Out-Null
+    }
+})
+
+$ctrl.BtnPickExe.Add_Click({
+    try {
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Filter = 'Game Executable (*.exe)|*.exe|All Files (*.*)|*.*'
+        if (Test-ValidDirectory $ctrl.TxtGameDir.Text) {
+            $dlg.InitialDirectory = $ctrl.TxtGameDir.Text.Trim()
+        }
+        if ($dlg.ShowDialog()) {
+            $script:selectedExe = $dlg.FileName
+            $ctrl.TxtGameDir.Text = Split-Path -Parent $dlg.FileName
+            Update-GameStatus
+            [void](Save-SettingsFromUI)
+        }
+    } catch {
+        [System.Windows.MessageBox]::Show("Unable to open File Picker ($($_.Exception.Message)). Paste your game folder path directly.", "File Picker Error", 'OK', 'Error') | Out-Null
+    }
+})
+
+$ctrl.BtnAutoDetect.Add_Click({
+    $d = Get-DefaultSettings
+    $d.GameDir = $ctrl.TxtGameDir.Text.Trim()
+    $d.GameExe = $script:selectedExe
+    Apply-SettingsToUI $d
+    [void](Save-SettingsFromUI)
+    Append-LogLine "Hardware auto-detect profile applied ($($script:hwProfile.SummaryText))"
+})
+
+$ctrl.BtnSaveSettings.Add_Click({
+    [void](Save-SettingsFromUI)
+    Append-LogLine "Settings saved to simlauncher_settings.json"
+})
+
+$ctrl.BtnOpenFolder.Add_Click({
+    Start-Process explorer.exe "`"$BundleRoot`""
+})
+
+$ctrl.BtnClearLog.Add_Click({
+    $ctrl.TxtLog.Clear()
+})
+
+$ctrl.BtnPreset2xFg.Add_Click({
+    Set-ComboByText $ctrl.CmbOutput '1280x720'
+    Set-ComboByText $ctrl.CmbRenderScale 'Auto (67%)'
+    Set-ComboByText $ctrl.CmbUpscaler '6 (FSR)'
+    $targetFg = if ($script:hwProfile.HasIntelIgpu -and $script:hwProfile.HasDiscreteGpu) { '2x (Intel iGPU)' } else { 'Off' }
+    Set-ComboByText $ctrl.CmbIgpuFg $targetFg
+    [void](Save-SettingsFromUI)
+    Append-LogLine "Preset applied: iGPU 2x FG (720p, Auto 67%, FG: $targetFg)"
+})
+
+$ctrl.BtnPreset3xFg.Add_Click({
+    Set-ComboByText $ctrl.CmbOutput '1280x720'
+    Set-ComboByText $ctrl.CmbRenderScale 'Auto (67%)'
+    Set-ComboByText $ctrl.CmbUpscaler '6 (FSR)'
+    $targetFg = if ($script:hwProfile.HasIntelIgpu -and $script:hwProfile.HasDiscreteGpu) { '3x (Intel iGPU)' } else { 'Off' }
+    Set-ComboByText $ctrl.CmbIgpuFg $targetFg
+    [void](Save-SettingsFromUI)
+    Append-LogLine "Preset applied: iGPU 3x FG (720p, Auto 67%, FG: $targetFg)"
+})
+
+$ctrl.BtnPresetCrisp.Add_Click({
+    Set-ComboByText $ctrl.CmbOutput '1280x720'
+    Set-ComboByText $ctrl.CmbRenderScale 'Auto (67%)'
+    Set-ComboByText $ctrl.CmbUpscaler '6 (FSR)'
+    Set-ComboByText $ctrl.CmbIgpuFg 'Off'
+    [void](Save-SettingsFromUI)
+    Append-LogLine "Preset applied: Native Crisp (720p, Auto 67%, direct primary GPU)"
+})
+
+$ctrl.BtnPresetFast.Add_Click({
+    Set-ComboByText $ctrl.CmbOutput '1280x720'
+    Set-ComboByText $ctrl.CmbRenderScale '0.5'
+    Set-ComboByText $ctrl.CmbUpscaler '6 (FSR)'
+    Set-ComboByText $ctrl.CmbIgpuFg 'Off'
+    [void](Save-SettingsFromUI)
+    Append-LogLine "Preset applied: Native Fast (720p, 0.5x scale, direct primary GPU)"
+})
+
+$ctrl.BtnStop.Add_Click({
+    if ($null -ne $script:runner) {
+        Append-LogLine "Stopping SimLauncher session..."
+        $script:runner.Dispose()
+        $script:runner = $null
+        $timer.Stop()
+        $ctrl.BtnPlay.IsEnabled = $true
+        $ctrl.BtnPrepare.IsEnabled = $true
+        $ctrl.BtnStop.IsEnabled = $false
+        $ctrl.TxtRunState.Text = 'Stopped'
+    }
+})
+
+$ctrl.BtnPrepare.Add_Click({
+    if ($null -ne $script:runner) { return }
+    $s = Save-SettingsFromUI
+    Update-CoreStatus
+
+    if (-not (Test-Path -LiteralPath $CoreExe -PathType Leaf)) {
+        [System.Windows.MessageBox]::Show("Missing SimLauncher runtime:`n$CoreExe", "Runtime Not Found", 'OK', 'Error') | Out-Null
+        return
+    }
+    $gameDir = $s.GameDir
+    if (-not $gameDir -or -not (Test-Path -LiteralPath $gameDir -PathType Container)) {
+        [System.Windows.MessageBox]::Show("Please select your Game Folder before running Prepare Shaders.", "Game Folder Not Selected", 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    $envMap = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($s.Adapter -and $s.Adapter -ne 'Auto (Primary GPU)') {
+        $envMap['VICTORY_D3D12_ADAPTER'] = $s.Adapter
+    }
+
+    $logPath = $null
+    if ($s.SaveLog) {
+        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $logPath = Join-Path $BundleRoot "simlauncher_shaders_$stamp.log"
+    }
+
+    $args = "shaders `"$gameDir`""
+    $ctrl.TxtLog.Clear()
+    Append-LogLine "=== SimLauncher preparing shaders in: $gameDir ==="
+    if ($logPath) { Append-LogLine "=== Log file: $logPath ===" }
+
+    try {
+        $script:runner = New-Object SimProcessRunner($CoreExe, $args, $BundleRoot, $envMap, $logPath)
+        $ctrl.BtnPlay.IsEnabled = $false
+        $ctrl.BtnPrepare.IsEnabled = $false
+        $ctrl.BtnStop.IsEnabled = $true
+        $ctrl.TxtRunState.Text = "Preparing shaders..."
+        $timer.Start()
+    } catch {
+        Append-LogLine "ERROR: $($_.Exception.Message)"
+        $ctrl.TxtRunState.Text = 'Shader preparation failed'
+    }
+})
+
+$ctrl.BtnPlay.Add_Click({
+    if ($null -ne $script:runner) { return }
+    $s = Save-SettingsFromUI
+    Update-CoreStatus
+
+    if (-not (Test-Path -LiteralPath $CoreExe -PathType Leaf)) {
+        [System.Windows.MessageBox]::Show("Missing SimLauncher runtime:`n$CoreExe", "Runtime Not Found", 'OK', 'Error') | Out-Null
+        return
+    }
+    $gameExe = $s.GameExe
+    if (-not $gameExe -or -not (Test-Path -LiteralPath $gameExe -PathType Leaf)) {
+        [System.Windows.MessageBox]::Show("Please select your Game Folder (or pick the game .exe) before clicking PLAY.", "Game Not Selected", 'OK', 'Warning') | Out-Null
+        return
+    }
+    if ($script:prereqReport.MissingCritical -gt 0) {
+        $missingLines = ($script:prereqReport.Items | Where-Object { $_ -match '^\[MISSING\]' }) -join "`n"
+        $ans = [System.Windows.MessageBox]::Show("Required PC components are missing:`n`n$missingLines`n`nOpen 'System Check & Guide' for details, or click Yes to try launching anyway.", "Missing Prerequisites", 'YesNo', 'Warning')
+        if ($ans -ne [System.Windows.MessageBoxResult]::Yes) {
+            Show-SystemGuideDialog
+            return
+        }
+    }
+
+    $hw = $script:hwProfile
+    $spareBlocks = '4'
+    $stagingBlocks = '2'
+    $cardRoomTargets = '384'
+    $lowVram4gb = ($hw.PrimaryVramGb -gt 0 -and $hw.PrimaryVramGb -le 4.5)
+    $lowRam16gb = ($hw.RamGb -gt 0 -and $hw.RamGb -le 18)
+    $midRam24gb = ($hw.RamGb -gt 18 -and $hw.RamGb -le 26)
+
+    if ($lowVram4gb -or $lowRam16gb) {
+        $spareBlocks = '2'
+        $stagingBlocks = '1'
+        $cardRoomTargets = '256'
+    } elseif ($midRam24gb) {
+        $spareBlocks = '3'
+        $stagingBlocks = '1'
+    }
+
+    $envMap = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $envMap['VICTORY_WINDOW_TITLE']             = 'SimLauncher'
+    $envMap['VICTORY_MESH_BATCH']               = if ($s.MeshBatch) { $s.MeshBatch } else { '8' }
+    $envMap['VICTORY_RESIDENCY']                = '1'
+    $envMap['VICTORY_RESIDENCY_LIMITED']        = '1'
+    $envMap['VICTORY_LEVELS_ON_DEMAND']         = '0'
+    $envMap['VICTORY_TEXTURE_POOL']             = if ($s.TexturePool) { '1' } else { '0' }
+    $envMap['VICTORY_POOL_BLOCK_MB']            = if ($s.PoolBlockMb) { $s.PoolBlockMb } else { '16' }
+    $envMap['VICTORY_POOL_SPARE_BLOCKS']        = $spareBlocks
+    $envMap['VICTORY_POOL_STAGING_BLOCKS']      = $stagingBlocks
+    $envMap['VICTORY_RIPE_BLOCKS']              = '2'
+    $envMap['VICTORY_TEXTURE_KEEP']             = '2'
+    $envMap['VICTORY_TEXTURE_OVERFLOW_L0']      = '1'
+    $envMap['VICTORY_L0_MAX_MB']                = if ($s.L0MaxMb) { $s.L0MaxMb } else { '4096' }
+    $envMap['VICTORY_CARD_ROOM_FOR_TARGETS_MB'] = $cardRoomTargets
+    $envMap['VICTORY_CARD_ROOM_FOR_BUFFERS']    = '0'
+    $envMap['VICTORY_CARD_BUFFERS_MIN_MB']      = '1'
+    if ($lowVram4gb) {
+        $envMap['VICTORY_CARD_BUFFERS_MB']      = '256'
+    }
+    $envMap['VICTORY_BAKE_TEXTURES_MS']         = '8000'
+    $envMap['VICTORY_OUTPUT']                   = $s.Output
+    $envMap['VICTORY_TEXTURE_NO_WAIT']          = '1'
+    $envMap['VICTORY_RELAY']                    = '2'
+    $envMap['VICTORY_WIDE_BACK']                = '1'
+    $envMap['VICTORY_CARD_REHASH_RUNS']         = '1'
+    $envMap['VICTORY_JOIN_COPIES']              = '1'
+    $envMap['VICTORY_INDIRECT_WINDOW']          = '1'
+    $envMap['VICTORY_RELAY_COPY']               = '1'
+    $envMap['VICTORY_CARD_STEPS']               = '2'
+    $envMap['VICTORY_PLACED_ORDER']             = if ($s.PlacedOrder) { '1' } else { '0' }
+    $envMap['VICTORY_INDIRECT_BATCH']           = '2'
+    $envMap['VICTORY_MAP_THREADS']              = '1'
+    $envMap['VICTORY_TITLE_PRIORITIES']         = '0'
+    $envMap['VICTORY_CARD_AWAKE']               = '1'
+    $envMap['VICTORY_AMBIENT']                  = if ($s.Ambient) { $s.Ambient } else { '0.6' }
+    $envMap['VICTORY_D3D12_DRED']               = 'light'
+
+    switch ($s.TexCap) {
+        '512 (4GB VRAM Safe)' { $envMap['VICTORY_TEXTURE_MAX'] = '512' }
+        '1024 (High Detail)'  { $envMap['VICTORY_TEXTURE_MAX'] = '1024' }
+        '256 (Max VRAM Save)' { $envMap['VICTORY_TEXTURE_MAX'] = '256' }
+        'Uncapped'            { $envMap['VICTORY_TEXTURE_MAX'] = '0' }
+    }
+
+    if ($s.Adapter -and $s.Adapter -ne 'Auto (Primary GPU)') {
+        $envMap['VICTORY_D3D12_ADAPTER'] = $s.Adapter
+    }
+    if ($s.RenderScale -and $s.RenderScale -ne 'Auto (67%)') {
+        $envMap['VICTORY_RENDER_SCALE'] = $s.RenderScale
+    }
+    if ($s.Upscaler -eq '6 (FSR)') { $envMap['VICTORY_UPSCALER'] = '6' }
+    elseif ($s.Upscaler -eq '7')   { $envMap['VICTORY_UPSCALER'] = '7' }
+
+    if ($s.IgpuFg -eq '2x (Intel iGPU)')     { $envMap['VICTORY_IGPU_FG'] = '2' }
+    elseif ($s.IgpuFg -eq '3x (Intel iGPU)') { $envMap['VICTORY_IGPU_FG'] = '3' }
+
+    if ($s.ShowPanel) { $envMap['VICTORY_PANEL'] = '1' }
+    if ($s.FastMode) {
+        $envMap['VICTORY_THIN']       = '1'
+        if ($s.CpuHighPools -or $hw.CpuCores -ge 16) {
+            $envMap['VICTORY_JOIN_PARTS'] = '8'
+        } elseif ($hw.CpuCores -ge 8) {
+            $envMap['VICTORY_JOIN_PARTS'] = '6'
+        } else {
+            $envMap['VICTORY_JOIN_PARTS'] = '4'
+        }
+    }
+    if ($s.CpuHighPools) {
+        $envMap['VICTORY_THIN_THREADS'] = '12'
+        $envMap['VICTORY_LAND_THREADS'] = '8'
+    } elseif ($hw.CpuCores -ge 8) {
+        $envMap['VICTORY_THIN_THREADS'] = '6'
+        $envMap['VICTORY_LAND_THREADS'] = '4'
+    } else {
+        $envMap['VICTORY_THIN_THREADS'] = '4'
+        $envMap['VICTORY_LAND_THREADS'] = '2'
+    }
+
+    foreach ($line in ($s.ExtraEnv -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if ($trimmed -and $trimmed.Contains('=')) {
+            $parts = $trimmed.Split('=', 2)
+            $k = $parts[0].Trim()
+            $v = $parts[1].Trim()
+            if ($k) { $envMap[$k] = $v }
+        }
+    }
+
+    $logPath = $null
+    if ($s.SaveLog) {
+        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $logPath = Join-Path $BundleRoot "simlauncher_$stamp.log"
+    }
+
+    $args = "run --execute --console $($s.Console) `"$gameExe`""
+    $ctrl.TxtLog.Clear()
+    Append-LogLine "=== SimLauncher starting: $(Split-Path -Leaf $gameExe) ($($s.Output), $($s.RenderScale), TexCap: $($s.TexCap), iGPU FG: $($s.IgpuFg)) ==="
+    if ($logPath) { Append-LogLine "=== Log file: $logPath ===" }
+
+    try {
+        $script:runner = New-Object SimProcessRunner($CoreExe, $args, $BundleRoot, $envMap, $logPath)
+        $ctrl.BtnPlay.IsEnabled = $false
+        $ctrl.BtnPrepare.IsEnabled = $false
+        $ctrl.BtnStop.IsEnabled = $true
+        $ctrl.TxtRunState.Text = "Running ($($s.Output), $($s.Console))"
+        $timer.Start()
+    } catch {
+        Append-LogLine "ERROR: $($_.Exception.Message)"
+        $ctrl.TxtRunState.Text = 'Launch failed'
+    }
+})
+
+$window.Add_Closing({
+    if ($null -ne $script:runner) {
+        $script:runner.Dispose()
+        $script:runner = $null
+    }
+    $timer.Stop()
+})
+
+[void]$window.ShowDialog()

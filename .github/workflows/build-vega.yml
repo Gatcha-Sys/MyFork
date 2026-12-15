@@ -1,0 +1,38 @@
+name: Build victory (Vega)
+
+# Compila o victory.exe num servidor Windows do GitHub e deixa o resultado
+# (victory-vega.zip: victory.exe, shader-replace, rx580\) em "Artifacts".
+on:
+  workflow_dispatch:
+  push:
+    branches: [victory-vega]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cargo build --release -p victory
+      - name: Package
+        run: |
+          $out = 'pkg\victory-vega'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target\release\victory.exe $out
+          if (Test-Path target\shader-replace) { Copy-Item -Recurse target\shader-replace $out }
+          Copy-Item -Recurse rx580 "$out\rx580"
+          Copy-Item VEGA.md $out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-vega
+          path: pkg/victory-vega
+          if-no-files-found: error
