@@ -16,6 +16,11 @@
 - **Fixed before release:** The DXIL validator refused the emulated programs because they declared the raw-buffer flag, which it counts only for declared buffers (the scratch buffer is reached through the heap).
 - **Known limits:** Groups of an indirect dispatch past its rounds are not drawn (the log says the capacity once). Each part or round still costs a barrier between its compute work and its draw. A pixel program that reads `SV_PrimitiveID` gets the rasterizer's number, not the mesh program's. Untested on Vega hardware.
 
+### Runtimes in a new folder
+- **Why:** The release zip does not carry the Direct3D 12 Agility SDK runtime (`D3D12\D3D12Core.dll`, 1.620.2) that `vodka.exe` names to the D3D12 loader. In a new folder the device is refused with `0x887E0003` until the launcher (System, Runtimes) or `scripts\get-runtimes.ps1 -Components D3D12` installs it.
+- **Log:** Before that error the log now says whether `D3D12Core.dll` is beside the program and how to install it.
+- **Complete package:** The Vega workflow also uploads `vodka-win64-vega-completo`, the same package with `D3D12\`, `fsr\` and `SDL3.dll`, downloaded and verified (SHA-256 and signature) by the package's own `scripts\get-runtimes.ps1`.
+
 ### `vodka.env` for launchers that pass no environment variables
 - **Why:** Some launchers (AmericasLauncher) start `vodka.exe` without the user's environment variables, so no `LARP_*` switch could be used with them.
 - **The file:** `vodka.env` beside `vodka.exe`, one `NAME=value` per line (`#` starts a comment). Only names that start with `LARP_` are read, and a variable that the process already has wins over the file. The log line `vodka.env: settings read` says what was applied. See `docs/vodka-env.md` for the switches that help with a GPU hang.

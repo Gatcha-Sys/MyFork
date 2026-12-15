@@ -35,6 +35,24 @@ jobs:
             dist/vodka-win64.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
+      # O mesmo pacote com os runtimes que o vodka.exe precisa numa AMD:
+      # D3D12\ (Agility SDK 1.620.2, sem ele o D3D12 recusa o device com
+      # 0x887E0003), fsr\ e SDL3.dll. Baixados e conferidos (SHA-256 e
+      # assinatura) pelo scripts\get-runtimes.ps1 do proprio pacote.
+      - name: Package with the runtimes (D3D12, FSR, SDL3)
+        run: |
+          $full = Join-Path $PWD 'dist\vodka-win64-vega-completo'
+          Expand-Archive -LiteralPath 'dist\vodka-win64.zip' -DestinationPath $full
+          & (Join-Path $full 'scripts\get-runtimes.ps1') -Destination $full -Components D3D12,FSR,SDL3
+          foreach ($file in 'D3D12\D3D12Core.dll', 'fsr\amd_fidelityfx_loader_dx12.dll', 'SDL3.dll') {
+            if (-not (Test-Path -LiteralPath (Join-Path $full $file) -PathType Leaf)) { throw "$file is missing." }
+          }
+          Compress-Archive -Path (Join-Path $full '*') -DestinationPath 'dist\vodka-win64-vega-completo.zip'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-win64-vega-completo
+          path: dist/vodka-win64-vega-completo.zip
+          if-no-files-found: error
       # Os shaders da emulacao de mesh shaders (Vega): validados pelo dxil.dll
       # do Windows SDK, criados num device WARP, e a conversao do desenho
       # indireto rodada no WARP. Depois do upload: o pacote sai mesmo se

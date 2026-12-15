@@ -1959,12 +1959,42 @@ fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
     })
 }
 
+/// Says, before the error (the launcher reads the line after it), whether the
+/// Agility SDK runtime the executable names (`D3D12\D3D12Core.dll`, version
+/// 1.620.2) is beside it: the release zip does not carry it, so a fresh
+/// folder refuses the device with 0x887E0003 until it is installed.
+fn agility_hint() {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_owned))
+    else {
+        return;
+    };
+    let core = dir.join("D3D12").join("D3D12Core.dll");
+    if core.is_file() {
+        tracing::warn!(
+            path = %core.display(),
+            "host device: D3D12Core.dll is beside the program but its SDK configuration was refused; it may be \
+             another Agility SDK version than 1.620.2: repair the Agility SDK in the launcher (System, Runtimes)"
+        );
+    } else {
+        tracing::warn!(
+            path = %core.display(),
+            "host device: no D3D12Core.dll beside the program; install the Agility SDK in the launcher (System, \
+             Runtimes) or run scripts\\get-runtimes.ps1 -Components D3D12"
+        );
+    }
+}
+
 fn initialize_once<T>(
     slot: &OnceLock<Result<T, String>>,
     initialize: impl FnOnce() -> Result<T, DeviceFailure>,
 ) -> Result<&T, &str> {
     slot.get_or_init(|| {
         initialize().map_err(|e| {
+            if e.error.code().0 as u32 == 0x887e_0003 {
+                agility_hint();
+            }
             tracing::error!(error = %e.error, "host device: no D3D12 device; command lists will not run");
             e.startup_message()
         })
