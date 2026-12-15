@@ -649,6 +649,41 @@ pub(crate) fn table_srv_range_flags(
     }
 }
 
+/// The optional device features each program asks for (its container's `SFI0` bits,
+/// `D3D_SHADER_REQUIRES_*`), with the ones a GCN card may lack named: for the log of a
+/// pipeline the driver refuses, since a bit the device lacks is refused with
+/// `E_INVALIDARG` and no other word.
+fn required_features(dxils: &[Option<Arc<[u8]>>]) -> Vec<String> {
+    const NAMED: [(u64, &str); 7] = [
+        (0x1000, "rasterizer-ordered views"),
+        (0x8000, "64-bit integers"),
+        (0x2_0000, "barycentrics"),
+        (0x4_0000, "native 16-bit"),
+        (0x10_0000, "ray tracing tier 1.1"),
+        (0x40_0000, "64-bit atomics on typed resources"),
+        (0x1000_0000, "64-bit atomics on heap resources"),
+    ];
+    dxils
+        .iter()
+        .flatten()
+        .map(|blob| {
+            let bits = larp_shader::dxbc::Container::parse(blob)
+                .ok()
+                .and_then(|c| c.part(larp_shader::dxbc::FourCC::SFI0).and_then(|p| p.data.get(..8)))
+                .map(|d| u64::from_le_bytes(d.try_into().expect("8 bytes")));
+            let Some(bits) = bits else {
+                return "none".to_owned();
+            };
+            let named: Vec<&str> = NAMED.iter().filter(|(b, _)| bits & b != 0).map(|&(_, n)| n).collect();
+            if named.is_empty() {
+                format!("{bits:#x}")
+            } else {
+                format!("{bits:#x} ({})", named.join(", "))
+            }
+        })
+        .collect()
+}
+
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
@@ -1567,6 +1602,7 @@ impl HostPipeline {
         };
         // The driver may reject the layout only when it sees the shader.
         // Keep the same retry order for compute, mesh and graphics PSOs.
+        let features = required_features(&dxils);
         let rejected = |kind: &str, error: windows::core::Error| {
             if super::blobs::passed_over() {
                 return None;
@@ -1579,7 +1615,7 @@ impl HostPipeline {
                 tracing::warn!(%error, ?shaders, kind, root_dwords, quad, "host pipeline: retrying without promotions");
                 Self::build(shaders, g, quad, fallback, true)
             } else {
-                tracing::warn!(%error, ?shaders, kind, "host pipeline: refused");
+                tracing::warn!(%error, ?shaders, kind, ?features, "host pipeline: refused");
                 None
             }
         };

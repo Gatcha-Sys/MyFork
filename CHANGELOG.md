@@ -19,7 +19,8 @@
 ### Runtimes in a new folder
 - **Why:** The release zip does not carry the Direct3D 12 Agility SDK runtime (`D3D12\D3D12Core.dll`, 1.620.2) that `vodka.exe` names to the D3D12 loader. In a new folder the device is refused with `0x887E0003` until the launcher (System, Runtimes) or `scripts\get-runtimes.ps1 -Components D3D12` installs it.
 - **Log:** Before that error the log now says whether `D3D12Core.dll` is beside the program and how to install it.
-- **Complete package:** The Vega workflow also uploads `vodka-win64-vega-completo`, the same package with `D3D12\`, `fsr\` and `SDL3.dll`, downloaded and verified (SHA-256 and signature) by the package's own `scripts\get-runtimes.ps1`.
+- **Refused pipelines:** The `host pipeline: refused` line now lists the optional features each of its programs asks for (the container's `SFI0` bits, with ray tracing tier 1.1, 64-bit atomics, 64-bit integers, barycentrics, native 16-bit and rasterizer-ordered views named), and the device's line `host device: optional shader features` says which of those the card has. A bit the card lacks is refused with `E_INVALIDARG` and nothing else.
+- **Complete package:** The Vega workflow also uploads `vodka-win64-vega-completo`, the same package with `D3D12\`, `fsr\` and `SDL3.dll`, downloaded and verified (SHA-256 and signature) by the package's own `scripts\get-runtimes.ps1`. Its `D3D12\` also has the debug layer of the same Agility SDK (`d3d12SDKLayers.dll`), which `LARP_D3D12_DEBUG=1` needs: Windows' own Graphics Tools layer does not match the 1.620.2 runtime.
 
 ### `vodka.env` for launchers that pass no environment variables
 - **Why:** Some launchers (AmericasLauncher) start `vodka.exe` without the user's environment variables, so no `LARP_*` switch could be used with them.

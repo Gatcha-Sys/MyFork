@@ -2426,6 +2426,22 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             larp_shader::emit::set_host_mesh_shaders(mesh || !crate::meshemu::switch());
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
             let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32);
+            // What a translation may ask for and a GCN card may lack (a refused pipeline's log
+            // line lists the bits its programs ask for).
+            let mut o9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, (&raw mut o9).cast(), size_of_val(&o9) as u32);
+            let mut o11 = D3D12_FEATURE_DATA_D3D12_OPTIONS11::default();
+            let _ =
+                device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, (&raw mut o11).cast(), size_of_val(&o11) as u32);
+            let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32);
+            tracing::info!(
+                int64 = o1.Int64ShaderOps.as_bool(),
+                atomic64_typed = o9.AtomicInt64OnTypedResourceSupported.as_bool(),
+                atomic64_heap = o11.AtomicInt64OnDescriptorHeapResourceSupported.as_bool(),
+                ray_tracing_tier = o5.RaytracingTier.0,
+                "host device: optional shader features"
+            );
             tracing::info!(
                 barycentrics = o3.BarycentricsSupported.as_bool(),
                 barycentrics_used = bary,

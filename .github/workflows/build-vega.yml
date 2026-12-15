@@ -44,7 +44,26 @@ jobs:
           $full = Join-Path $PWD 'dist\vodka-win64-vega-completo'
           Expand-Archive -LiteralPath 'dist\vodka-win64.zip' -DestinationPath $full
           & (Join-Path $full 'scripts\get-runtimes.ps1') -Destination $full -Components D3D12,FSR,SDL3
-          foreach ($file in 'D3D12\D3D12Core.dll', 'fsr\amd_fidelityfx_loader_dx12.dll', 'SDL3.dll') {
+          # A camada de debug do mesmo Agility SDK (LARP_D3D12_DEBUG=1): a do
+          # Windows ("Ferramentas de Graficos") nao serve ao runtime 1.620.2.
+          $nupkg = Join-Path $env:RUNNER_TEMP 'd3d12.nupkg'
+          curl.exe --location --fail --silent --show-error --retry 2 --output $nupkg 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg'
+          if ($LASTEXITCODE -ne 0) { throw 'The Agility SDK package did not download.' }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $nupkg).Hash -ne '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC') {
+            throw 'The Agility SDK package failed its SHA-256 check.'
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead($nupkg)
+          try {
+            $entry = $zip.Entries | Where-Object { $_.FullName -ieq 'build/native/bin/x64/d3d12SDKLayers.dll' } | Select-Object -First 1
+            if (-not $entry) { throw 'The Agility SDK package has no d3d12SDKLayers.dll.' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $full 'D3D12\d3d12SDKLayers.dll'))
+          } finally { $zip.Dispose() }
+          $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $full 'D3D12\d3d12SDKLayers.dll')
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '^CN=Microsoft Corporation(,|$)') {
+            throw "d3d12SDKLayers.dll is not signed by Microsoft ($($signature.Status))."
+          }
+          foreach ($file in 'D3D12\D3D12Core.dll', 'D3D12\d3d12SDKLayers.dll', 'fsr\amd_fidelityfx_loader_dx12.dll', 'SDL3.dll') {
             if (-not (Test-Path -LiteralPath (Join-Path $full $file) -PathType Leaf)) { throw "$file is missing." }
           }
           Compress-Archive -Path (Join-Path $full '*') -DestinationPath 'dist\vodka-win64-vega-completo.zip'

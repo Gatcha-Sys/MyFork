@@ -23,7 +23,7 @@ Try one change at a time and keep the log of each run.
 
 | Line | What it tells |
 |---|---|
-| `LARP_D3D12_DEBUG=1` | Turns on the D3D12 debug layer (needs Windows' "Graphics Tools" feature). The first error it finds is added to the crash line (`debug layer: ...`). Slower. |
+| `LARP_D3D12_DEBUG=1` | Turns on the D3D12 debug layer (needs `D3D12\d3d12SDKLayers.dll` of the same Agility SDK, which the `vodka-win64-vega-completo` package has). The first error it finds is added to the crash line (`debug layer: ...`). Slower. |
 | `LARP_ASYNC_COMPUTE=1` | Turns the true compute queue back on (off by default on Vega). If it crashes again only with this on, the compute queue's barriers are the problem. |
 | `LARP_ONE_QUEUE=1` | Runs the title's compute submissions on the graphics queue. |
 | `LARP_SPLIT_WAVES=0` | Turns split waves off: console programs of 32 lanes are refused by the driver instead of run. Tells whether the hang is in a split-wave program. |
