@@ -4978,6 +4978,18 @@ impl<'a> Lower<'a> {
             let entry = self.s.entry;
             self.s.kill_by_quad_mask(entry, position, mask);
         }
+        if self.s.mesh_emu.is_some() {
+            // Both words an indirect execution's records set, always asked
+            // for, so the host's record has one shape for every program: the
+            // dispatch's first place in the scratch buffer, and the groups of
+            // its record before it (read as such only by a program that reads
+            // its group).
+            let first = self.host_word(RootType::Other(super::shader::USER_MESH_SCRATCH_BASE), 0, 0);
+            self.host_word(RootType::Other(super::shader::USER_GROUP_BASE), 0, 0);
+            if let Some(emu) = &mut self.s.mesh_emu {
+                emu.scratch = Some(first);
+            }
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);

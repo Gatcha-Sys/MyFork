@@ -288,6 +288,12 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16
 /// promoted static table root SRVs (`t<PROMOTED_SRV_BASE + k>`).
 pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
+/// `RootType::Other` code of a user-data dword the host sets: the first
+/// group place in the mesh scratch buffer ([`MeshLayout`]) of the groups of
+/// this dispatch, before which other dispatches' groups lie. 0 for a direct
+/// dispatch; an indirect one's records, which share one round of the
+/// buffer, each set their own. Asked for by every emulated mesh program.
+pub const USER_MESH_SCRATCH_BASE: u32 = 0x10c;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -411,11 +417,15 @@ pub(crate) struct MeshEmu {
     /// The scratch buffer's handle and the group's first byte, made in the
     /// entry block at their first use.
     at: Option<(V, V)>,
+    /// The dispatch's first group place in the buffer
+    /// ([`USER_MESH_SCRATCH_BASE`], loaded in the entry block before any
+    /// output is stored); none: 0.
+    pub scratch: Option<V>,
 }
 
 impl MeshEmu {
     pub fn new(layout: MeshLayout) -> Self {
-        Self { layout, at: None }
+        Self { layout, at: None, scratch: None }
     }
 }
 
@@ -1114,11 +1124,18 @@ impl Shader {
         let h = self.op_native(e, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
         // (a raw buffer, writable)
         let h = self.annotate(e, h, 11 | 0x1000, 0);
-        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
-        // The group as the host dispatched it (its part of the dispatch):
-        // its place in the scratch buffer, which holds one part at a time.
+        // (Not `RAW_BUFFERS`: the validator counts only declared raw buffers
+        // for that flag, and refuses a declared flag nothing uses.)
+        self.flags |= flags::RESOURCE_HEAP;
+        // The group as the host dispatched it (its part of the dispatch),
+        // after the places of the dispatches before it in this round of the
+        // buffer (an indirect execution's earlier records): its place.
         let x = self.m.i32(0);
         let group = self.op_native(e, "groupId.i32", Attr::ReadNone, self.t.i32, 94, &[x]);
+        let group = match emu.scratch {
+            Some(first) => self.m.bin(e, super::bitcode::Bin::Add, group, first),
+            None => group,
+        };
         let bytes = self.m.i32(emu.layout.group_bytes());
         let base = self.m.bin(e, super::bitcode::Bin::Mul, group, bytes);
         if let Some(emu) = &mut self.mesh_emu {

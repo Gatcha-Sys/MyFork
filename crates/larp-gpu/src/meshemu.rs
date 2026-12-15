@@ -15,15 +15,31 @@
 //! barrier, a draw of three vertices for each primitive a group may have,
 //! one instance a group (`crate::draw` `dispatch_mesh`).
 //!
+//!
+//! An indirect mesh execution's group counts lie in GPU memory. A pass of
+//! ours ([`convert`]) reads its records there and lays their groups one
+//! after another over [`indirect_rounds`] rounds of the scratch buffer,
+//! each round as many groups as a part holds: for each round, a record of
+//! each title record it covers, a dispatch of the compute half (with its
+//! first place in the buffer and the groups of its record before it, set
+//! by the record: [`Half::indirect`]) and a draw of one instance whose
+//! first vertex is that place's. The host then executes each round's
+//! dispatches, a barrier, and its draws. Groups past the last round are not
+//! drawn.
+//!
 //! `LARP_MESH_EMULATION=0` turns it off (mesh pipelines are refused, as
 //! before); `LARP_MESH_SCRATCH_MB` sizes the scratch buffer (default 64,
-//! 8 to 512).
+//! 8 to 512); `LARP_MESH_INDIRECT_ROUNDS` sets the rounds of an indirect
+//! execution (default 4, 1 to 16).
 
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::s;
 
-use crate::host::host;
+use crate::host::{HostList, host};
 use crate::hostmem::Pool;
 
 /// The scratch buffer's size without `LARP_MESH_SCRATCH_MB`: 64 MiB, a part
@@ -118,19 +134,102 @@ pub(crate) fn groups_per_part(layout: &larp_shader::emit::MeshLayout) -> u32 {
 
 /// The compute half of an emulated mesh pipeline and its scratch layout.
 pub(crate) struct Emulated {
-    pub(crate) cs: std::sync::Arc<crate::pipeline::host::HostPipeline>,
+    pub(crate) half: std::sync::Arc<Half>,
     pub(crate) layout: larp_shader::emit::MeshLayout,
 }
 
-/// A compute half kept for other pipelines of its mesh program.
-struct Half(std::sync::Arc<crate::pipeline::host::HostPipeline>);
+/// The compute half of the emulated pipelines of one mesh program, kept for
+/// all of them, and what an indirect execution of it needs (made at the
+/// first).
+pub(crate) struct Half {
+    pub(crate) cs: crate::pipeline::host::HostPipeline,
+    indirect: OnceLock<Option<Indirect>>,
+}
 // SAFETY: as host pipelines are kept for every thread (`crate::pipeline::make`): D3D12
-// pipelines and root signatures are free-threaded, and a half is never changed once made.
+// pipelines, root signatures and command signatures are free-threaded, and a half is never
+// changed once made (its indirect part is made once).
 unsafe impl Send for Half {}
 // SAFETY: as above.
 unsafe impl Sync for Half {}
 
-type Halves = std::collections::HashMap<(String, bool), Half>;
+/// The command signature of an indirect execution's dispatches of a
+/// compute half: the dispatch's first group place in the scratch buffer
+/// (`larp_shader::emit::USER_MESH_SCRATCH_BASE`), the groups of its record
+/// before it (`USER_GROUP_BASE`), then the groups ([`DISPATCH_WORDS`] words
+/// a record, as [`convert`] writes them); and the root parameter both words
+/// are in.
+pub(crate) struct Indirect {
+    pub(crate) signature: ID3D12CommandSignature,
+    pub(crate) param: u32,
+}
+
+/// The words of a dispatch record [`convert`] writes.
+const DISPATCH_WORDS: u32 = larp_shader::emit::MESH_EMU_DISPATCH_WORDS;
+/// The words of a draw record.
+const DRAW_WORDS: u32 = larp_shader::emit::MESH_EMU_DRAW_WORDS;
+/// The conversion's source (`larp_shader::emit::MESH_EMU_CONVERT`).
+const CONVERT: &str = larp_shader::emit::MESH_EMU_CONVERT;
+
+impl Half {
+    /// The indirect part (none: the half's program lacks either word, or
+    /// the host refused the signature; said once for the half).
+    pub(crate) fn indirect(&self) -> Option<&Indirect> {
+        self.indirect
+            .get_or_init(|| {
+                let made = indirect_signature(&self.cs);
+                if made.is_none() {
+                    tracing::warn!(
+                        pipeline = %self.cs.name,
+                        "mesh emulation: no indirect dispatch signature; its indirect executions are dropped"
+                    );
+                }
+                made
+            })
+            .as_ref()
+    }
+}
+
+fn indirect_signature(cs: &crate::pipeline::host::HostPipeline) -> Option<Indirect> {
+    use larp_shader::RootType;
+    use larp_shader::emit::{USER_GROUP_BASE, USER_MESH_SCRATCH_BASE};
+    let stage = cs.stages.first()?;
+    let (param, _) = stage.user_data?;
+    let words = &stage.translated().host.user_data;
+    let word = |code| words.iter().find(|u| u.root == RootType::Other(code)).map(|u| u.index);
+    let (scratch, group) = (word(USER_MESH_SCRATCH_BASE)?, word(USER_GROUP_BASE)?);
+    let constant = |dest| D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+            Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                RootParameterIndex: param,
+                DestOffsetIn32BitValues: dest,
+                Num32BitValuesToSet: 1,
+            },
+        },
+    };
+    let arguments = [
+        constant(scratch),
+        constant(group),
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: DISPATCH_WORDS * 4,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: the description and its arguments live through the call; the
+    // root signature is the half's, which the constants are of.
+    let made = unsafe { host()?.device.CreateCommandSignature(&desc, &cs.root, &mut signature) };
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "mesh emulation: indirect dispatch signature refused");
+        return None;
+    }
+    Some(Indirect { signature: signature?, param })
+}
+
+type Halves = std::collections::HashMap<(String, bool), std::sync::Arc<Half>>;
 
 /// The compute halves made, by mesh program (its hash) and whether it was
 /// made without promoted bindings: a program the title pairs with many
@@ -143,15 +242,222 @@ pub(crate) fn compute_half(
     hash: &str,
     lean: bool,
     make: impl FnOnce() -> Option<crate::pipeline::host::HostPipeline>,
-) -> Option<std::sync::Arc<crate::pipeline::host::HostPipeline>> {
+) -> Option<std::sync::Arc<Half>> {
     let key = (hash.to_owned(), lean);
     if let Some(made) = HALVES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|h| h.get(&key)) {
-        return Some(made.0.clone());
+        return Some(made.clone());
     }
     // (made outside the lock: two threads may make one each, the first kept)
-    let made = std::sync::Arc::new(make()?);
+    let made = std::sync::Arc::new(Half { cs: make()?, indirect: OnceLock::new() });
     let mut halves = HALVES.lock().unwrap_or_else(|e| e.into_inner());
-    Some(halves.get_or_insert_with(Default::default).entry(key).or_insert(Half(made)).0.clone())
+    Some(halves.get_or_insert_with(Default::default).entry(key).or_insert(made).clone())
+}
+
+/// `LARP_MESH_INDIRECT_ROUNDS`: the rounds of the scratch buffer an
+/// indirect execution's groups may take (default 4, 1 to [`MOST_ROUNDS`]).
+/// Each round costs two barriers whether its groups fill it or not.
+pub(crate) fn indirect_rounds() -> u32 {
+    static ROUNDS: OnceLock<u32> = OnceLock::new();
+    *ROUNDS.get_or_init(|| {
+        std::env::var("LARP_MESH_INDIRECT_ROUNDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(4, |n| n.clamp(1, MOST_ROUNDS))
+    })
+}
+
+/// The most rounds the conversion keeps counts for.
+const MOST_ROUNDS: u32 = larp_shader::emit::MESH_EMU_MOST_ROUNDS;
+/// The most bytes one conversion writes; past them, fewer rounds.
+const MOST_CONVERTED: u64 = 4 << 20;
+
+/// Where [`convert`] writes, in words from its first: each round's count
+/// of records first, then the rounds' dispatch records (`records` places
+/// each), then their draw records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Converted {
+    pub(crate) rounds: u32,
+    records: u32,
+    dispatch_at: u32,
+    draw_at: u32,
+    words: u32,
+}
+
+impl Converted {
+    /// The layout for an execution of at most `records` records over at
+    /// most `rounds` rounds: fewer rounds where they would pass
+    /// [`MOST_CONVERTED`] (none: not even one fits).
+    pub(crate) fn new(rounds: u32, records: u32) -> Option<Self> {
+        let per_round = u64::from(records) * u64::from(DISPATCH_WORDS + DRAW_WORDS) * 4;
+        let fit = (MOST_CONVERTED / per_round.max(1)).min(u64::from(rounds.clamp(1, MOST_ROUNDS))) as u32;
+        if fit == 0 || records == 0 {
+            return None;
+        }
+        let head = fit.next_multiple_of(4);
+        let dispatch_at = head;
+        let draw_at = dispatch_at + fit * records * DISPATCH_WORDS;
+        let words = draw_at + fit * records * DRAW_WORDS;
+        Some(Self { rounds: fit, records, dispatch_at, draw_at, words })
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        u64::from(self.words) * 4
+    }
+
+    /// The places a round has for records (its count says how many are
+    /// written).
+    pub(crate) fn records_per_round(&self) -> u32 {
+        self.records
+    }
+
+    /// Round `k`'s count of records, its dispatch records and its draw
+    /// records, in bytes from the first.
+    pub(crate) fn round(&self, k: u32) -> (u64, u64, u64) {
+        let at = |w: u32| u64::from(w) * 4;
+        (
+            at(k),
+            at(self.dispatch_at + k * self.records * DISPATCH_WORDS),
+            at(self.draw_at + k * self.records * DRAW_WORDS),
+        )
+    }
+}
+
+
+struct Converter {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Converter {}
+// SAFETY: as above.
+unsafe impl Sync for Converter {}
+
+fn converter() -> Option<&'static Converter> {
+    static MADE: OnceLock<Option<Converter>> = OnceLock::new();
+    MADE.get_or_init(|| match make_converter() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "mesh emulation: no conversion pass; indirect mesh executions are dropped");
+            None
+        }
+    })
+    .as_ref()
+}
+
+fn make_converter() -> windows::core::Result<Converter> {
+    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    let compiled = unsafe {
+        D3DCompile(
+            CONVERT.as_ptr().cast(),
+            CONVERT.len(),
+            s!("mesh conversion"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        if let Some(errors) = errors {
+            // SAFETY: the blob's own bytes.
+            let text =
+                unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
+            tracing::warn!("mesh emulation: the conversion did not compile: {}", String::from_utf8_lossy(text));
+        }
+        return Err(e);
+    }
+    let code = code.ok_or_else(windows::core::Error::empty)?;
+    let root = crate::host::root_signature_from_params(
+        device,
+        &[
+            crate::host::root_param_constants(0, 8),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )?;
+    // SAFETY: the blob's own bytes; our root signature.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            ..Default::default()
+        })?;
+        crate::host::name(&pso, || "mesh emulation: indirect conversion".into());
+        Ok(Converter { root, pso })
+    }
+}
+
+/// Records, in `list`, the conversion of an indirect mesh execution's
+/// `records` records of `stride` bytes at `src` (its count at `count`, if
+/// any) into a place of the list's indirect scratch buffer of its own, for
+/// a program whose groups take `per` groups a round and draw `vertices`
+/// vertices each, and the barrier before the executions read it. The
+/// buffer, the place's first byte and its layout; none, with nothing
+/// recorded, if it does not fit. Replaces the list's compute root signature
+/// and pipeline (callers bind theirs after).
+pub(crate) fn convert(
+    list: &HostList,
+    (src, src_at): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+    per: u32,
+    vertices: u32,
+) -> Option<(ID3D12Resource, u64, Converted)> {
+    if stride < 12 || !stride.is_multiple_of(4) || !src_at.is_multiple_of(4) {
+        return None;
+    }
+    let layout = Converted::new(indirect_rounds(), records)?;
+    let c = converter()?;
+    let (dst, at) = list.indirect_slot(layout.bytes())?;
+    // SAFETY: live D3D12 buffer resources.
+    let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress() + src_at, dst.GetGPUVirtualAddress() + at) };
+    let count_gpu = match count {
+        // SAFETY: as above.
+        Some((buffer, off)) if off.is_multiple_of(4) => Some(unsafe { buffer.GetGPUVirtualAddress() } + off),
+        Some(_) => return None,
+        None => None,
+    };
+    if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
+        return None;
+    }
+    let constants = [
+        stride / 4,
+        records,
+        u32::from(count_gpu.is_some()),
+        per,
+        vertices,
+        layout.rounds,
+        layout.dispatch_at,
+        layout.draw_at,
+    ];
+    list.note_gpu_work();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("mesh conversion (ours): {records} record(s), {} round(s) of {per} groups", layout.rounds));
+    // SAFETY: an open list; our root signature and pipeline; the title
+    // records' host copy, its count and the list's scratch, live. The
+    // scratch stays common (promoted to unordered access here), as
+    // `crate::indirect`'s clamp leaves it.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, count_gpu.unwrap_or(src_gpu));
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.Dispatch(1, 1, 1);
+    }
+    crate::barriers::clamp_after(list, &dst);
+    Some((dst, at, layout))
 }
 
 #[cfg(test)]

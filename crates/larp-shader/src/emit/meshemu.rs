@@ -60,6 +60,134 @@ pub fn mesh_emu_layout(ms: &[u8]) -> Result<MeshLayout, ShaderError> {
     Ok(mesh_layout(vertices.len(), prims.len(), &io))
 }
 
+/// The words of a dispatch record of an emulated indirect mesh execution
+/// ([`MESH_EMU_CONVERT`]): the dispatch's first group place in the scratch
+/// buffer (`USER_MESH_SCRATCH_BASE`), the groups of its title record before
+/// it (`USER_GROUP_BASE`), then the groups in x, y and z.
+pub const MESH_EMU_DISPATCH_WORDS: u32 = 5;
+/// The words of a draw record: vertices an instance (the vertex program's
+/// vertices a group, times the groups), one instance, the first vertex (the
+/// first group place's) and the first instance (0).
+pub const MESH_EMU_DRAW_WORDS: u32 = 4;
+/// The most rounds [`MESH_EMU_CONVERT`] counts records for.
+pub const MESH_EMU_MOST_ROUNDS: u32 = 16;
+
+/// The pass (HLSL for the system's compiler, `cs_5_1`; one group) that turns
+/// the records of an indirect mesh execution into the emulation's: its
+/// constants (`b0`) are the record stride in words, the records, whether a
+/// count (`t1`, its first word) bounds them, the groups a round holds, the
+/// vertex program's vertices a group, the rounds, and the words where the
+/// dispatch and the draw records begin. It writes (`u0`, words) each round's
+/// count of records from word 0, then round k's dispatch records from
+/// `dispatch_at + k * records * 5`, its draw records from
+/// `draw_at + k * records * 4`. The title's records are at `t0`.
+///
+/// The conversion: one group of 64 lanes walks the title's records in order,
+/// 64 at a time. A scan of their group counts gives each record its groups'
+/// places, one after another; for each round (`per` groups), a record writes
+/// the part of its groups that falls in it at the place after the records
+/// wholly before the round. Records past a count buffer's count, over 65,535
+/// groups (a slot the title has not filled, all ones) or with no groups in y
+/// or z have none. Written for `D3DCompile` (as the host's indirect clamp):
+/// structured word buffers, the loop bound in constants (its barriers are in
+/// flow every lane takes).
+pub const MESH_EMU_CONVERT: &str = r#"
+cbuffer Convert : register(b0) {
+    uint stride_words;
+    uint records;
+    uint has_count;
+    uint per;
+    uint vertices;
+    uint rounds;
+    uint dispatch_at;
+    uint draw_at;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> count_buf : register(t1);
+RWStructuredBuffer<uint> dst : register(u0);
+static const uint MOST = 65535u;
+static const uint CAP = 1u << 30;
+groupshared uint sums[64];
+groupshared uint firsts[16];
+groupshared uint ends[16];
+[numthreads(64, 1, 1)]
+void main(uint gi : SV_GroupIndex) {
+    uint n = records;
+    if (has_count != 0u) {
+        n = min(n, count_buf[0]);
+    }
+    if (gi < 16u) {
+        firsts[gi] = 0u;
+        ends[gi] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint total = 0u;
+    for (uint chunk = 0u; chunk < records; chunk += 64u) {
+        uint r = chunk + gi;
+        uint x = 0u;
+        if (r < n) {
+            uint at = r * stride_words;
+            uint3 g = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
+            if (g.x <= MOST && g.y != 0u && g.z != 0u) {
+                x = g.x;
+            }
+        }
+        sums[gi] = x;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint off = 1u; off < 64u; off <<= 1u) {
+            uint add = gi >= off ? sums[gi - off] : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            sums[gi] += add;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        uint start = total + sums[gi] - x;
+        uint end = start + x;
+        uint was;
+        // The records wholly before each round, and those that begin
+        // before it ends: both a run from the first record.
+        if (r < n) {
+            for (uint k = 0u; k < rounds; k++) {
+                uint lo = k * per;
+                if (end <= lo) {
+                    InterlockedAdd(firsts[k], 1u, was);
+                }
+                if (start < lo + per) {
+                    InterlockedAdd(ends[k], 1u, was);
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (r < n) {
+            for (uint k = 0u; k < rounds; k++) {
+                uint lo = k * per;
+                uint hi = lo + per;
+                if (end > lo && start < hi) {
+                    uint a = max(start, lo);
+                    uint m = min(end, hi) - a;
+                    uint j = k * records + r - firsts[k];
+                    uint d = dispatch_at + j * 5u;
+                    dst[d] = a - lo;
+                    dst[d + 1u] = a - start;
+                    dst[d + 2u] = m;
+                    dst[d + 3u] = 1u;
+                    dst[d + 4u] = 1u;
+                    uint w = draw_at + j * 4u;
+                    dst[w] = vertices * m;
+                    dst[w + 1u] = 1u;
+                    dst[w + 2u] = vertices * (a - lo);
+                    dst[w + 3u] = 0u;
+                }
+            }
+        }
+        total = min(total + sums[63], CAP);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi < rounds) {
+        dst[gi] = ends[gi] - firsts[gi];
+    }
+}
+"#;
+
 /// Where an output the vertex program writes comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -74,10 +202,12 @@ enum Source {
 /// The vertex program that draws what the translation of the console mesh
 /// program `ms` (its container) stored, for a pipeline whose translated
 /// pixel program is `ps` (its DXIL container; none: a pipeline without
-/// one), and the scratch layout it reads. The host draws
+/// one), and the scratch layout it reads. A direct dispatch's draw has
 /// [`MeshLayout::vertices_per_group`] vertices an instance, one instance
 /// for each group of a part of the dispatch, the part's groups from the
-/// scratch buffer's start.
+/// scratch buffer's start; an indirect execution's draws, one instance of
+/// that many vertices a group, from the first vertex of the record's first
+/// group place (the vertex number's whole groups add to the instance).
 pub fn mesh_emu_vs(ms: &[u8], ps: Option<&[u8]>) -> Result<(Vec<u8>, MeshLayout), ShaderError> {
     let (vertices, prims, io) = console_outputs(ms)?;
     let layout = mesh_layout(vertices.len(), prims.len(), &io);
@@ -225,7 +355,15 @@ fn build(layout: MeshLayout, outputs: &[(SigElement, Source)]) -> Vec<u8> {
     };
     let k = |s: &mut Shader, v: u32| s.m.i32(v);
 
-    // The group's first byte, the primitive and the corner.
+    // The group: the instance, after the whole groups the vertex number
+    // passes (a direct draw has one group an instance, numbered from 0; an
+    // indirect execution's draw, one instance whose first vertex is its
+    // record's first group's). Its first byte, the primitive and the corner.
+    let per = k(&mut s, layout.vertices_per_group().max(1));
+    let past = s.m.bin(b, Bin::UDiv, vertex_id, per);
+    let group = s.m.bin(b, Bin::Add, group, past);
+    let skipped = s.m.bin(b, Bin::Mul, past, per);
+    let vertex_id = s.m.bin(b, Bin::Sub, vertex_id, skipped);
     let bytes = k(&mut s, layout.group_bytes());
     let base = s.m.bin(b, Bin::Mul, group, bytes);
     let three = k(&mut s, 3);
@@ -294,7 +432,8 @@ fn build(layout: MeshLayout, outputs: &[(SigElement, Source)]) -> Vec<u8> {
         }
     }
     s.m.terminate(b, Term::Ret);
-    s.flags |= super::shader::flags::RESOURCE_HEAP | super::shader::flags::RAW_BUFFERS;
+    // (no declared raw buffer: the validator wants no `RAW_BUFFERS` flag)
+    s.flags |= super::shader::flags::RESOURCE_HEAP;
     s.finish()
 }
 
@@ -468,6 +607,15 @@ mod tests {
         assert!(parsed.part(FourCC::PSG1).is_none());
         let outputs = super::super::signature(parsed.part(FourCC::OSG1).expect("outputs").data).expect("signature");
         assert!(outputs.is_empty());
+        // Both words an indirect execution's records set, the program's
+        // group read or not; the mesh program asks for neither.
+        let asks = |s: &super::super::HostShader, code| {
+            s.user_data.iter().any(|u| u.root == crate::RootType::Other(code))
+        };
+        for code in [super::super::shader::USER_MESH_SCRATCH_BASE, super::super::shader::USER_GROUP_BASE] {
+            assert!(asks(&emulated, code), "{code:#x}");
+            assert!(!asks(&native_ms, code), "{code:#x}");
+        }
         validate(&emulated.dxil);
         validate(&vertex_program());
     }
@@ -543,5 +691,436 @@ mod tests {
         // Program kind 1 (vertex), shader model 6.6.
         assert_eq!(u32::from_le_bytes(program[..4].try_into().unwrap()), 1 << 16 | 0x66);
         assert!(c.part(FourCC::PSG1).is_none());
+    }
+
+    /// One conversion's case: the title's records (x, y, z; a fourth word
+    /// of padding each), its count, the groups a round holds, the vertices
+    /// a group and the rounds.
+    struct Case {
+        records: Vec<[u32; 3]>,
+        count: Option<u32>,
+        per: u32,
+        vertices: u32,
+        rounds: u32,
+    }
+
+    /// Where a case's conversion writes, in words: as the host lays it out.
+    fn places(c: &Case) -> (u32, u32, usize) {
+        let n = c.records.len() as u32;
+        let dispatch_at = c.rounds.next_multiple_of(4);
+        let draw_at = dispatch_at + c.rounds * n * MESH_EMU_DISPATCH_WORDS;
+        (dispatch_at, draw_at, (draw_at + c.rounds * n * MESH_EMU_DRAW_WORDS) as usize)
+    }
+
+    fn source(c: &Case) -> Vec<u32> {
+        c.records.iter().flat_map(|r| [r[0], r[1], r[2], 0xdead_beef]).collect()
+    }
+
+    /// [`MESH_EMU_CONVERT`] on the CPU, step for step (64 lanes, a chunk at
+    /// a time); unwritten words are `u32::MAX`.
+    fn convert_model(c: &Case) -> Vec<u32> {
+        let (dispatch_at, draw_at, words) = places(c);
+        let src = source(c);
+        let (records, stride) = (c.records.len() as u32, 4);
+        let mut dst = vec![u32::MAX; words];
+        let n = c.count.map_or(records, |k| records.min(k));
+        let (mut firsts, mut ends) = ([0u32; 16], [0u32; 16]);
+        let mut total = 0u32;
+        let mut chunk = 0;
+        while chunk < records {
+            let x: Vec<u32> = (0..64)
+                .map(|gi| {
+                    let r = chunk + gi;
+                    if r >= n {
+                        return 0;
+                    }
+                    let at = (r * stride) as usize;
+                    let g = [src[at], src[at + 1], src[at + 2]];
+                    if g[0] <= 65_535 && g[1] != 0 && g[2] != 0 { g[0] } else { 0 }
+                })
+                .collect();
+            let mut sums = x.clone();
+            for gi in 1..64 {
+                sums[gi] += sums[gi - 1];
+            }
+            let span = |gi: usize| {
+                let start = total + sums[gi] - x[gi];
+                (start, start + x[gi])
+            };
+            for gi in 0..64 {
+                if chunk + gi as u32 >= n {
+                    continue;
+                }
+                let (start, end) = span(gi);
+                for k in 0..c.rounds {
+                    let lo = k * c.per;
+                    firsts[k as usize] += u32::from(end <= lo);
+                    ends[k as usize] += u32::from(start < lo + c.per);
+                }
+            }
+            for gi in 0..64 {
+                let r = chunk + gi as u32;
+                if r >= n {
+                    continue;
+                }
+                let (start, end) = span(gi);
+                for k in 0..c.rounds {
+                    let (lo, hi) = (k * c.per, (k + 1) * c.per);
+                    if end > lo && start < hi {
+                        let a = start.max(lo);
+                        let m = end.min(hi) - a;
+                        let j = k * records + r - firsts[k as usize];
+                        let d = (dispatch_at + j * MESH_EMU_DISPATCH_WORDS) as usize;
+                        dst[d..d + 5].copy_from_slice(&[a - lo, a - start, m, 1, 1]);
+                        let w = (draw_at + j * MESH_EMU_DRAW_WORDS) as usize;
+                        dst[w..w + 4].copy_from_slice(&[c.vertices * m, 1, c.vertices * (a - lo), 0]);
+                    }
+                }
+            }
+            total = (total + sums[63]).min(1 << 30);
+            chunk += 64;
+        }
+        for k in 0..c.rounds as usize {
+            dst[k] = ends[k] - firsts[k];
+        }
+        dst
+    }
+
+    /// Round k's records as the conversion wrote them: (dispatch, draw).
+    fn rounds_of(c: &Case, dst: &[u32]) -> Vec<Vec<([u32; 5], [u32; 4])>> {
+        let (dispatch_at, draw_at, _) = places(c);
+        let records = c.records.len() as u32;
+        (0..c.rounds)
+            .map(|k| {
+                (0..dst[k as usize])
+                    .map(|j| {
+                        let i = k * records + j;
+                        let d = (dispatch_at + i * MESH_EMU_DISPATCH_WORDS) as usize;
+                        let w = (draw_at + i * MESH_EMU_DRAW_WORDS) as usize;
+                        (dst[d..d + 5].try_into().unwrap(), dst[w..w + 4].try_into().unwrap())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// What the emulation must make of a case: every group of every record
+    /// the title counts drawn once, in title order, while the rounds hold
+    /// them; each round's places apart, within the round, and its draw on
+    /// its dispatch's places.
+    fn check(c: &Case, dst: &[u32]) {
+        let n = c.count.map_or(c.records.len(), |k| c.records.len().min(k as usize));
+        let groups: Vec<u32> = c
+            .records
+            .iter()
+            .enumerate()
+            .map(|(r, g)| if r < n && g[0] <= 65_535 && g[1] != 0 && g[2] != 0 { g[0] } else { 0 })
+            .collect();
+        let starts: Vec<u32> = groups.iter().scan(0, |t, &x| Some(std::mem::replace(t, *t + x))).collect();
+        let held = c.rounds * c.per;
+        let mut drawn: Vec<Vec<u32>> = groups.iter().map(|&x| vec![0; x as usize]).collect();
+        for (k, round) in rounds_of(c, dst).into_iter().enumerate() {
+            let lo = k as u32 * c.per;
+            let mut next = 0;
+            let mut last = 0;
+            for (dispatch, draw) in round {
+                let [place, before, m, y, z] = dispatch;
+                assert_eq!((y, z), (1, 1));
+                assert_eq!(draw, [c.vertices * m, 1, c.vertices * place, 0]);
+                if m == 0 {
+                    continue;
+                }
+                // In order, apart, within the round.
+                assert_eq!(place, next, "round {k}: places one after another");
+                next = place + m;
+                assert!(next <= c.per);
+                let r = starts.iter().rposition(|&s| s <= lo + place).expect("a record");
+                let r = (r..groups.len()).find(|&r| groups[r] > before && starts[r] + before == lo + place).expect("its record");
+                assert!(r >= last, "title order");
+                last = r;
+                for g in before..before + m {
+                    drawn[r][g as usize] += 1;
+                }
+            }
+        }
+        for (r, d) in drawn.iter().enumerate() {
+            for (g, &times) in d.iter().enumerate() {
+                let want = u32::from(starts[r] + (g as u32) < held);
+                assert_eq!(times, want, "record {r} group {g}");
+            }
+        }
+    }
+
+    fn cases() -> Vec<Case> {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut out = vec![
+            Case { records: vec![[7, 1, 1]], count: None, per: 100, vertices: 384, rounds: 4 },
+            // One spans the rounds, one is past the count.
+            Case { records: vec![[3, 1, 1], [250, 1, 1], [5, 1, 1]], count: Some(2), per: 100, vertices: 6, rounds: 2 },
+            // Unfilled slots, no groups in y, empty ones.
+            Case {
+                records: vec![[u32::MAX, u32::MAX, u32::MAX], [4, 0, 1], [0, 1, 1], [9, 1, 1], [0, 1, 1]],
+                count: None,
+                per: 9,
+                vertices: 3,
+                rounds: 3,
+            },
+            // Nothing counted.
+            Case { records: vec![[5, 1, 1]; 3], count: Some(0), per: 10, vertices: 3, rounds: 4 },
+        ];
+        for _ in 0..24 {
+            let len = 1 + next() % 300;
+            let records = (0..len).map(|_| [if next() % 7 == 0 { 0 } else { next() % 90 }, 1, 1]).collect();
+            let count = (next() % 3 == 0).then(|| next() % (len + 20));
+            out.push(Case { records, count, per: 1 + next() % 2000, vertices: 3 * (1 + next() % 128), rounds: 1 + next() % 16 });
+        }
+        out
+    }
+
+    #[test]
+    fn an_indirect_executions_groups_are_drawn_once_in_order_while_the_rounds_hold_them() {
+        for c in cases() {
+            check(&c, &convert_model(&c));
+        }
+    }
+
+    /// The conversion compiled by the system's compiler and run on the host
+    /// device (WARP with `LARP_WARP=1`; none: nothing to check), word for
+    /// word as on the CPU.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_conversion_runs_on_a_host_as_on_the_cpu() {
+        let host = match super::super::host::Host::new() {
+            Ok(host) => host,
+            Err(e) if std::env::var_os("LARP_WARP").is_some() => panic!("LARP_WARP: {e}"),
+            Err(_) => return,
+        };
+        let run = gpu::Run::new(&host.device);
+        for c in cases().iter().take(12) {
+            let got = run.convert(c);
+            let want = convert_model(c);
+            assert_eq!(&got[..c.rounds as usize], &want[..c.rounds as usize], "counts");
+            assert_eq!(rounds_of(c, &got), rounds_of(c, &want));
+            check(c, &got);
+        }
+    }
+
+    #[cfg(feature = "host")]
+    mod gpu {
+        use std::mem::ManuallyDrop;
+
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::{Interface, s};
+
+        use super::{Case, places, source};
+        use crate::emit::MESH_EMU_CONVERT;
+
+        pub(super) struct Run<'a> {
+            device: &'a ID3D12Device,
+            root: ID3D12RootSignature,
+            pso: ID3D12PipelineState,
+            queue: ID3D12CommandQueue,
+        }
+
+        fn bytes(blob: &ID3DBlob) -> &[u8] {
+            // SAFETY: the blob's own bytes, borrowed with it.
+            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
+        }
+
+        fn view(kind: D3D12_ROOT_PARAMETER_TYPE, register: u32) -> D3D12_ROOT_PARAMETER {
+            D3D12_ROOT_PARAMETER {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }
+        }
+
+        impl<'a> Run<'a> {
+            pub(super) fn new(device: &'a ID3D12Device) -> Self {
+                // SAFETY: plain D3D12 calls with descriptions and out
+                // pointers that live through them.
+                unsafe {
+                    let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+                    let compiled = D3DCompile(
+                        MESH_EMU_CONVERT.as_ptr().cast(),
+                        MESH_EMU_CONVERT.len(),
+                        s!("mesh conversion"),
+                        None,
+                        None,
+                        s!("main"),
+                        s!("cs_5_1"),
+                        0,
+                        0,
+                        &mut code,
+                        Some(&mut errors),
+                    );
+                    if let Err(e) = compiled {
+                        let text = errors.as_ref().map(|b| String::from_utf8_lossy(bytes(b)).into_owned());
+                        panic!("the conversion did not compile: {e}: {}", text.unwrap_or_default());
+                    }
+                    let code = code.expect("code");
+                    let params = [
+                        D3D12_ROOT_PARAMETER {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 8 },
+                            },
+                            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                        },
+                        view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                        view(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                        view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                    ];
+                    let desc = D3D12_ROOT_SIGNATURE_DESC {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        ..Default::default()
+                    };
+                    let mut blob: Option<ID3DBlob> = None;
+                    D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                        .expect("a root signature");
+                    let root: ID3D12RootSignature =
+                        device.CreateRootSignature(0, bytes(blob.as_ref().expect("blob"))).expect("a root signature");
+                    let code = bytes(&code);
+                    let pso: ID3D12PipelineState = device
+                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                            ..Default::default()
+                        })
+                        .expect("the conversion's pipeline");
+                    let queue: ID3D12CommandQueue = device
+                        .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            ..Default::default()
+                        })
+                        .expect("a queue");
+                    Run { device, root, pso, queue }
+                }
+            }
+
+            fn buffer(&self, heap: D3D12_HEAP_TYPE, len: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+                let flags = if heap == D3D12_HEAP_TYPE_DEFAULT {
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                } else {
+                    D3D12_RESOURCE_FLAG_NONE
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: len.max(256),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: descriptions that live through the call.
+                unsafe {
+                    self.device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            state,
+                            None,
+                            &mut made,
+                        )
+                        .expect("a buffer");
+                }
+                made.expect("a buffer")
+            }
+
+            fn upload(&self, words: &[u32]) -> ID3D12Resource {
+                let b = self.buffer(D3D12_HEAP_TYPE_UPLOAD, (words.len() * 4) as u64, D3D12_RESOURCE_STATE_GENERIC_READ);
+                // SAFETY: an upload buffer at least as long, mapped while written.
+                unsafe {
+                    let mut at = std::ptr::null_mut();
+                    b.Map(0, None, Some(&mut at)).expect("mapped");
+                    std::ptr::copy_nonoverlapping(words.as_ptr(), at.cast::<u32>(), words.len());
+                    b.Unmap(0, None);
+                }
+                b
+            }
+
+            /// The words the conversion writes for `c`.
+            pub(super) fn convert(&self, c: &Case) -> Vec<u32> {
+                let (dispatch_at, draw_at, words) = places(c);
+                let src = self.upload(&source(c));
+                let count = self.upload(&[c.count.unwrap_or(0)]);
+                let len = (words * 4) as u64;
+                let dst = self.buffer(D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_STATE_COMMON);
+                let back = self.buffer(D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST);
+                let constants = [
+                    4,
+                    c.records.len() as u32,
+                    u32::from(c.count.is_some()),
+                    c.per,
+                    c.vertices,
+                    c.rounds,
+                    dispatch_at,
+                    draw_at,
+                ];
+                // SAFETY: an open list of our own; every buffer lives
+                // until the queue has finished with it (waited below).
+                unsafe {
+                    let allocator: ID3D12CommandAllocator =
+                        self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+                    let list: ID3D12GraphicsCommandList = self
+                        .device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &self.pso)
+                        .expect("a list");
+                    list.SetComputeRootSignature(&self.root);
+                    list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(2, count.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
+                    list.Dispatch(1, 1, 1);
+                    let barrier = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: ManuallyDrop::new(Some(dst.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(std::slice::from_ref(&barrier));
+                    // (the barrier's reference to the buffer, given back)
+                    let transition = ManuallyDrop::into_inner(barrier.Anonymous.Transition);
+                    drop(ManuallyDrop::into_inner(transition.pResource));
+                    list.CopyBufferRegion(&back, 0, &dst, 0, len);
+                    list.Close().expect("closed");
+                    let lists = [Some(list.cast::<ID3D12CommandList>().expect("a list"))];
+                    self.queue.ExecuteCommandLists(&lists);
+                    let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                    self.queue.Signal(&fence, 1).expect("signalled");
+                    // (no event: waits here until the fence reaches 1)
+                    fence.SetEventOnCompletion(1, HANDLE::default()).expect("finished");
+                    let mut at = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut at)).expect("mapped");
+                    let got = std::slice::from_raw_parts(at.cast::<u32>(), words).to_vec();
+                    back.Unmap(0, None);
+                    got
+                }
+            }
+        }
     }
 }

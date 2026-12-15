@@ -146,7 +146,9 @@ pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enab
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use lower::{has_mesh_shaders, set_host_mesh_shaders};
-pub use meshemu::{mesh_emu_layout, mesh_emu_vs};
+pub use meshemu::{
+    MESH_EMU_CONVERT, MESH_EMU_DISPATCH_WORDS, MESH_EMU_DRAW_WORDS, MESH_EMU_MOST_ROUNDS, mesh_emu_layout, mesh_emu_vs,
+};
 pub(crate) use meshemu::mesh_layout;
 pub use shader::{MeshLayout, mesh_scratch_slot};
 pub use shader::{
@@ -154,7 +156,7 @@ pub use shader::{
     PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
     SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_MESH_SCRATCH_BASE, USER_PROMOTED_SRV_SHIFTS,
     USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
     VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
     view_heap_limit, view_title_limit,

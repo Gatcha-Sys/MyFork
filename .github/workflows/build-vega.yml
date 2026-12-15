@@ -26,13 +26,6 @@ jobs:
           node-version: '24'
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
-      # Os shaders da emulacao de mesh shaders (Vega): validados pelo dxil.dll
-      # do Windows SDK e criados num device WARP. Nao bloqueia o build.
-      - name: Check mesh emulation shaders (DXIL validator, WARP)
-        continue-on-error: true
-        env:
-          LARP_WARP: '1'
-        run: cargo test --locked -p larp-shader --features host --lib meshemu -- --nocapture
       - name: Build release
         run: .\scripts\build-release.ps1 -SkipInstaller -AllowDirty
       - uses: actions/upload-artifact@v4
@@ -42,3 +35,11 @@ jobs:
             dist/vodka-win64.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
+      # Os shaders da emulacao de mesh shaders (Vega): validados pelo dxil.dll
+      # do Windows SDK, criados num device WARP, e a conversao do desenho
+      # indireto rodada no WARP. Depois do upload: o pacote sai mesmo se
+      # falhar, mas a execucao fica marcada como falha.
+      - name: Check mesh emulation shaders (DXIL validator, WARP)
+        env:
+          LARP_WARP: '1'
+        run: cargo test --locked -p larp-shader --features host --lib meshemu -- --nocapture

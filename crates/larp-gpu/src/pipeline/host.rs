@@ -1709,11 +1709,11 @@ impl HostPipeline {
             let made = crate::meshemu::compute_half(&ms.hash, lean, || {
                 Self::build(std::slice::from_ref(ms), None, false, true, lean)
             });
-            let Some(cs) = made else {
+            let Some(half) = made else {
                 tracing::warn!(?shaders, "mesh emulation: no compute pipeline for the mesh program");
                 return None;
             };
-            Some((vs, Box::new(crate::meshemu::Emulated { cs, layout })))
+            Some((vs, Box::new(crate::meshemu::Emulated { half, layout })))
         } else {
             None
         };

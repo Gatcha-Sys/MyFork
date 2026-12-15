@@ -4922,11 +4922,12 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_MESH_SCRATCH_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_ZERO,
         };
-        // Set between the parts of a large dispatch (`group_base`).
-        if kind == USER_GROUP_BASE {
+        // Set between the parts of a large dispatch (`group_base`), and by
+        // an emulated indirect mesh execution's records (`crate::meshemu`).
+        if kind == USER_GROUP_BASE || kind == USER_MESH_SCRATCH_BASE {
             return 0;
         }
         // Added to the row of every other user-data read (`USER_ZERO`).
@@ -7541,7 +7542,7 @@ impl State {
             // The compute half reads the roots the title set for its graphics
             // stages: bound with them in the compute place.
             self.swap_bind_points();
-            let bound = self.bind(list, &emulated.cs, true);
+            let bound = self.bind(list, &emulated.half.cs, true);
             self.swap_bind_points();
             if !bound {
                 return false;
@@ -7553,7 +7554,7 @@ impl State {
             unsafe {
                 // The last part's draws read the scratch buffer: done first.
                 list.list.ResourceBarrier(&barrier);
-                match emulated.cs.group_base {
+                match emulated.half.cs.group_base {
                     Some((param, dword)) if base != 0 => {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
                         list.list.Dispatch(n, 1, 1);
@@ -7590,6 +7591,132 @@ impl State {
             inc_drawn();
             base += n;
         }
+        true
+    }
+
+    /// An indirect mesh execution of at most `max` records of `stride` bytes
+    /// on a host without mesh shaders (`crate::meshemu`): its records
+    /// converted on the GPU into rounds of the scratch buffer, then for each
+    /// round the compute half's dispatches (each with its place in the
+    /// buffer), a barrier and the draws of `p`. False if the records, the
+    /// conversion or a bind failed.
+    fn execute_indirect_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emulated: &crate::meshemu::Emulated,
+        (stride, max): (u32, u32),
+        records: &crate::indirect::Records,
+    ) -> bool {
+        let (arguments, len, count) = (records.address, records.bytes, records.counter);
+        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+            return false;
+        };
+        let counter = match count {
+            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+                Some(s) => Some((s, at)),
+                None => return false,
+            },
+            None => None,
+        };
+        let offset = args.offset(arguments);
+        if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
+            return false;
+        }
+        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+        if let Some((s, at)) = &counter {
+            s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+        }
+        if max == 0 {
+            return true;
+        }
+        let Some(scratch) = crate::meshemu::scratch() else {
+            once!("mesh emulation: dropped, no scratch buffer");
+            return false;
+        };
+        let per = crate::meshemu::groups_per_part(&emulated.layout);
+        let Some(indirect) = emulated.half.indirect() else { return false };
+        let Some(draw_signature) = host_signature_cloned(0, 16) else { return false };
+        let vertices = emulated.layout.vertices_per_group();
+        if per == 0 || vertices == 0 {
+            return false;
+        }
+        let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+        let Some((converted, at, layout)) =
+            crate::meshemu::convert(list, (&args.buffer, offset), count_arg, (stride, max), per, vertices)
+        else {
+            once!(max, stride, "mesh emulation: an indirect mesh execution's records not converted (dropped)");
+            return false;
+        };
+        once!(
+            rounds = layout.rounds,
+            groups = u64::from(layout.rounds) * u64::from(per),
+            "mesh emulation: indirect mesh executions run in rounds of the scratch buffer (groups past them are not drawn)"
+        );
+        // (The conversion bound its own compute root and pipeline.)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let barrier = [crate::host::uav_barrier_for(scratch)];
+        for k in 0..layout.rounds {
+            let (counted, dispatches, draws) = layout.round(k);
+            self.swap_bind_points();
+            let bound = self.bind(list, &emulated.half.cs, true);
+            self.swap_bind_points();
+            if !bound {
+                return false;
+            }
+            list.note_gpu_work();
+            list.bump_indirect_epoch();
+            // SAFETY: an open list with the compute half bound; the
+            // converted records and the scratch buffer live for the run; the
+            // signature is of the half's root signature.
+            unsafe {
+                // The last round's draws read the scratch buffer: done first.
+                list.list.ResourceBarrier(&barrier);
+                list.list.ExecuteIndirect(
+                    &indirect.signature,
+                    layout.records_per_round(),
+                    &converted,
+                    at + dispatches,
+                    &converted,
+                    at + counted,
+                );
+                list.list.ResourceBarrier(&barrier);
+            }
+            // (The records set the two words; the next bind sends them again.)
+            self.sent.forget(true, indirect.param);
+            inc_dispatched();
+            if !self.prepare_with(
+                list,
+                p,
+                false,
+                #[cfg(feature = "diagnostics")]
+                PrepPath::Indirect,
+            ) {
+                return false;
+            }
+            let topology = self.host_topology;
+            // SAFETY: an open list with the graphics half bound.
+            unsafe {
+                if topology != Some(4) {
+                    list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                }
+                list.list.ExecuteIndirect(
+                    &draw_signature,
+                    layout.records_per_round(),
+                    &converted,
+                    at + draws,
+                    &converted,
+                    at + counted,
+                );
+            }
+            self.host_topology = Some(4);
+            if self.topology_set {
+                self.apply_topology(list);
+            }
+            inc_drawn();
+        }
+        self.rect_indirect_cache = None;
         true
     }
 
@@ -10755,6 +10882,17 @@ impl State {
             }
             return false;
         };
+        // A host without mesh shaders: the records converted into the
+        // compute half's dispatches and the draws (`crate::meshemu`).
+        if kind == MESH
+            && let Some(emulated) = p.emulated.as_deref()
+        {
+            let ran = self.execute_indirect_mesh_emulated(list, p, emulated, (stride, max), &records);
+            if !ran {
+                setup_failed("mesh emulation: not converted or not bound");
+            }
+            return ran;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed either by a zero-GS vertex replacement
@@ -10779,13 +10917,6 @@ impl State {
                     || rect_mode != crate::pipeline::host::RectMode::None)
                     && !p.compute
                     && !p.mesh
-            }
-            // shortcut: an emulated mesh pipeline's indirect dispatches
-            // (`crate::meshemu`) are dropped; their group counts lie in GPU
-            // memory, where the parts the scratch buffer holds are not known.
-            MESH if p.emulated.is_some() => {
-                once!("mesh emulation: an indirect mesh dispatch dropped");
-                false
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
