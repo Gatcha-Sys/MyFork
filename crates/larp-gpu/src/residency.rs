@@ -150,6 +150,7 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// kept alive until the GPU completes the batch.
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     gate(queue);
+    crate::host::queue_trail(|| format!("{}: ExecuteCommandLists of {} lists", crate::host::queue_label(queue), lists.len()));
     // SAFETY: the caller meets ExecuteCommandLists' requirements.
     unsafe { queue.ExecuteCommandLists(lists) };
 }
@@ -168,6 +169,7 @@ fn gate(queue: &ID3D12CommandQueue) {
             continue;
         }
         // SAFETY: our queue and a fence of ours.
+        crate::host::queue_trail(|| format!("{}: waits for the paging fence at {}", crate::host::queue_label(queue), e.value));
         match unsafe { queue.Wait(&e.fence, e.value) } {
             Ok(()) => {
                 e.waited.push(key);

@@ -1177,6 +1177,36 @@ static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> = Mutex::new
 /// The entries kept.
 const TRAIL_MOST: usize = 96;
 
+/// The newest operations on the device's queues (lists sent, waits, tile
+/// mappings, residency, presents), said with [`TRAIL`] when the host
+/// device is removed: a hang that no list's breadcrumbs show (every list
+/// that started had finished, on a Vega 64) lies among these.
+static QUEUE_TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> =
+    Mutex::new(std::collections::VecDeque::new());
+/// The queue operations kept.
+const QUEUE_TRAIL_MOST: usize = 64;
+
+/// Notes an operation on a queue ([`QUEUE_TRAIL`]).
+pub(crate) fn queue_trail(what: impl FnOnce() -> String) {
+    let entry = (now_us(), thread_id(), what());
+    let mut trail = QUEUE_TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    if trail.len() >= QUEUE_TRAIL_MOST {
+        trail.pop_front();
+    }
+    trail.push_back(entry);
+}
+
+/// A queue's name for [`QUEUE_TRAIL`]: one of ours, or another's.
+pub(crate) fn queue_label(queue: &ID3D12CommandQueue) -> &'static str {
+    let raw = queue.as_raw();
+    match HOST.get().and_then(|h| h.as_ref().ok()) {
+        Some(h) if raw == h.queues[crate::queues::GRAPHICS].as_raw() => "graphics queue",
+        Some(h) if raw == h.queues[crate::queues::COMPUTE].as_raw() => "compute queue",
+        Some(h) if raw == h.copy_queue.as_raw() => "copy queue",
+        _ => "a queue not the host's",
+    }
+}
+
 /// Microseconds since the first call.
 pub(crate) fn now_us() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -1261,6 +1291,12 @@ pub(crate) fn removal_context() -> String {
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
+        let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+    }
+    drop(trail);
+    let queued = QUEUE_TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = write!(text, "\n  and the last {} operations on the queues, newest last:", queued.len());
+    for (at, thread, what) in queued.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
     }
     text
@@ -4361,6 +4397,9 @@ impl HeapScatter {
         let value = self.sent.load(Ordering::Relaxed);
         if value <= self.waited.load(Ordering::Relaxed) {
             return;
+        }
+        if unsafe { self.fence.GetCompletedValue() } < value {
+            queue_trail(|| format!("copy queue waits for the heap scatter at {value}"));
         }
         // SAFETY: the signal is already on graphics before this wait.
         if unsafe { self.fence.GetCompletedValue() } < value
@@ -8844,6 +8883,7 @@ impl Host {
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
+        queue_trail(|| format!("{} waits for the copy queue at {value}", crate::queues::name(queue)));
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
@@ -10794,6 +10834,7 @@ impl Host {
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
+        queue_trail(|| format!("{} waits for the other host queue at {value} (why {why})", crate::queues::name(queue)));
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
@@ -11023,6 +11064,7 @@ impl Host {
     /// the submissions.
     pub(crate) fn geometry_tiles_sent(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
+        queue_trail(|| format!("graphics queue signals the tile mappings at {value}"));
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
@@ -11051,6 +11093,7 @@ impl Host {
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
+        queue_trail(|| format!("copy queue waits for the tile mappings at {value}"));
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
@@ -11178,6 +11221,7 @@ impl Host {
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
         // is on the graphics queue.
+        queue_trail(|| format!("compute queue waits for the relay's fetch at {value}"));
         if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&fence, value) } {
             fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
         }
@@ -16558,6 +16602,7 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
+                queue_trail(|| format!("Present (sync interval {sync_interval}, flags {flags:?}, XeSS FG {xefg})"));
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {

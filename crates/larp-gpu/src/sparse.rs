@@ -598,6 +598,14 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         let offsets: Vec<u32> = runs.iter().map(|r| r.heap_tile.unwrap_or(0)).collect();
         let counts: Vec<u32> = runs.iter().map(|r| r.tiles).collect();
         let n = runs.len() as u32;
+        crate::host::queue_trail(|| {
+            format!(
+                "{}: UpdateTileMappings of {} tiles in {n} ranges {}",
+                crate::host::queue_label(queue),
+                counts.iter().map(|&c| u64::from(c)).sum::<u64>(),
+                if flag == D3D12_TILE_RANGE_FLAG_NULL { "to NULL" } else { "to heap memory" }
+            )
+        });
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {

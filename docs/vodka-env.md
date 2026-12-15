@@ -28,6 +28,9 @@ Try one change at a time and keep the log of each run.
 | `LARP_D3D12_DEBUG=1` | Turns on the D3D12 debug layer (needs `D3D12\d3d12SDKLayers.dll` of the same Agility SDK, which the `vodka-win64-vega-completo` package has). The first error it finds is added to the crash line (`debug layer: ...`). Slower. |
 | `LARP_ASYNC_COMPUTE=1` | Turns the true compute queue back on (off by default on Vega). If it crashes again only with this on, the compute queue's barriers are the problem. |
 | `LARP_ONE_QUEUE=1` | Runs the title's compute submissions on the graphics queue. |
+| `LARP_FRAME_GENERATION=off` | Turns every frame generation off (XeSS and FSR). `LARP_XESS_FG=0` alone hands frame generation to FSR's when `settings.ini` asks for it. |
+| `LARP_WINE_NO_SPARSE=1` | Makes the buffers of streamed geometry (and ray tracing's) whole, with no tile mappings (`UpdateTileMappings`) on the graphics queue. Takes more card memory. Tells whether a hang outside every list is in the mappings. |
+| `LARP_ASYNC_RESIDENT=0` | New read-only textures are resident when made, instead of being made resident by the paging queue with the host queues waiting for it. Tells whether a hang outside every list is in that paging. |
 | `LARP_XESS_FG=0` | Turns XeSS frame generation off, whatever `settings.ini` asks. On cards not Intel's it presents through a high-priority queue of its own, and it asks for 40 frames a second or more before generating. Tells whether a hang that comes when the title leaves the menu is in frame generation. |
 | `LARP_SPLIT_WAVES=0` | Turns split waves off: console programs of 32 lanes are refused by the driver instead of run. Tells whether the hang is in a split-wave program. |
 | `LARP_BARYCENTRICS=0` or `1` | Forces the barycentric fallback off or on. |
