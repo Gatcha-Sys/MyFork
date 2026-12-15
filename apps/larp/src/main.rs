@@ -205,9 +205,11 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Without it:
+        /// `LARP_CONSOLE` (`series-x` or `series-s`), else Series S, which needs less
+        /// card memory and RAM (this fork's default, for 8 GB cards and 16 GB of RAM).
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// Target in MB for lowering texture and geometry category budgets,
         /// relative to the console's streaming pool. The native total pool
         /// stays available for required loads. The title drops levels to fit
@@ -245,6 +247,17 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+}
+
+/// `--console`, else `LARP_CONSOLE` (`series-x` / `series-s`), else Series S: this fork's
+/// default, which needs less card memory and RAM than Series X.
+fn default_console(asked: Option<Console>) -> Console {
+    asked.unwrap_or_else(|| {
+        match std::env::var("LARP_CONSOLE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("series-x" | "seriesx" | "x") => Console::SeriesX,
+            _ => Console::SeriesS,
+        }
+    })
 }
 
 fn main() -> Result<()> {
@@ -343,7 +356,7 @@ fn main() -> Result<()> {
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+            run::run(&exe, unimplemented, strict, execute, default_console(console), stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),

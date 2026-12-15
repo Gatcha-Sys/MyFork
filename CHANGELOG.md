@@ -4,6 +4,10 @@
 
 **The shader cache rebuilds once.** The translator changed, so every GPU translates its shaders again on first start.
 
+### Series S by default
+- **Default console:** `vodka.exe run` without `--console` now starts as Xbox Series S, which needs less card memory and RAM. Before, it started as Series X. The VODKA launcher already passed Series S by default; this covers other launchers that call `vodka.exe` directly. `--console series-x` or `LARP_CONSOLE=series-x` brings Series X back.
+- **Logs and crash data:** Every run writes its log to `%LOCALAPPDATA%\larp\vodka-last-run.log` unless `LARP_LOG_FILE` names another file or is set empty. DRED crash data is recorded by default; `LARP_D3D12_DRED=0` turns it off.
+
 ### Pixel programs without barycentrics (from Old Wolf)
 - **Why pipelines were refused on Vega:** AMD's driver for GCN has no `SV_Barycentrics` / `GetAttributeAtVertex`. Every pixel program that read them was refused with `E_INVALIDARG` (`host pipeline: refused ... 0x80070057`).
 - **Fallback:** Where `D3D12_OPTIONS3.BarycentricsSupported` is false, an interpolation with computed weights becomes the hardware's own interpolation, a per-vertex value (P10/P20) becomes zero, and a raw barycentric read becomes zero. This is ported from bymsec/victory-rx580 (Old Wolf), which does the same on the RX 580. It is an approximation, so some surfaces can shade slightly differently.
