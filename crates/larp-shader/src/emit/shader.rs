@@ -332,6 +332,93 @@ pub(crate) struct Mesh {
     pub topology: u8,
 }
 
+/// The view-heap slot of the mesh emulation's scratch buffer
+/// ([`MeshLayout`]): three past [`heap_view_slot`] (after the mesh count
+/// report's), the same in every shader translated under one limit. On a
+/// host without mesh shaders ([`super::has_mesh_shaders`]) the host shows
+/// the buffer there, writable, in every view heap; a mesh program then
+/// runs as a compute program that stores its vertices and primitives
+/// there, and a vertex program made for the pipeline
+/// ([`super::mesh_emu_vs`]) draws them.
+pub fn mesh_scratch_slot() -> u32 {
+    heap_view_slot() + 3
+}
+
+/// Where an emulated mesh program's thread group leaves its outputs in the
+/// scratch buffer ([`mesh_scratch_slot`]), from the group's first byte
+/// (`group * group_bytes`, the group counted from the first of its part of
+/// the dispatch):
+///
+/// - a header of 16 bytes: the vertex and primitive counts the program set
+///   (`setMeshOutputCounts`);
+/// - `max_vertices` vertices of `vertex_stride` bytes: 16 bytes for each
+///   element of the program's vertex signature, in its order, component
+///   `c` at byte `4 c`;
+/// - `max_primitives` primitives of `primitive_stride` bytes: the three
+///   vertex indices in 16 bytes, then 16 bytes for each element of its
+///   primitive signature, as the vertices'.
+///
+/// The counts are the declared maxima, as the console program declares
+/// them, so the program's translation and the vertex program the host
+/// makes for it agree without anything passed between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    pub vertex_elements: u32,
+    pub primitive_elements: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+}
+
+impl MeshLayout {
+    /// Bytes of a group's header.
+    pub const HEADER: u32 = 16;
+
+    pub fn vertex_stride(&self) -> u32 {
+        16 * self.vertex_elements
+    }
+
+    pub fn primitive_stride(&self) -> u32 {
+        16 * (1 + self.primitive_elements)
+    }
+
+    /// The first vertex's byte in a group.
+    pub fn vertices_at(&self) -> u32 {
+        Self::HEADER
+    }
+
+    /// The first primitive's byte in a group.
+    pub fn primitives_at(&self) -> u32 {
+        Self::HEADER + self.max_vertices * self.vertex_stride()
+    }
+
+    /// A group's bytes, a multiple of 256 so each group starts on its own
+    /// cache lines.
+    pub fn group_bytes(&self) -> u32 {
+        (self.primitives_at() + self.max_primitives * self.primitive_stride()).next_multiple_of(256)
+    }
+
+    /// The vertices the host draws for a group: three for each primitive it
+    /// may have.
+    pub fn vertices_per_group(&self) -> u32 {
+        3 * self.max_primitives
+    }
+}
+
+/// A mesh program lowered as a compute program ([`MeshLayout`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MeshEmu {
+    pub layout: MeshLayout,
+    /// The scratch buffer's handle and the group's first byte, made in the
+    /// entry block at their first use.
+    at: Option<(V, V)>,
+}
+
+impl MeshEmu {
+    pub fn new(layout: MeshLayout) -> Self {
+        Self { layout, at: None }
+    }
+}
+
 /// What a geometry shader declares: triangles in, triangle strips out on
 /// stream 0, one instance.
 #[derive(Debug, Clone, Copy)]
@@ -382,6 +469,9 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// A mesh shader made a compute shader for a host without mesh shaders:
+    /// its outputs go to the scratch buffer ([`MeshLayout`]).
+    pub mesh_emu: Option<MeshEmu>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -505,6 +595,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_emu: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -583,6 +674,9 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        if self.mesh_emu.is_some() && matches!(opcode, 168 | 169 | 171 | 172) {
+            return self.mesh_emu_op(block, name, opcode, args);
+        }
         if self.split_waves
             && super::split_waves::rewrites(opcode)
             && let Some(v) = self.split_wave_op(block, name, attr, ret, opcode, args)
@@ -1006,6 +1100,93 @@ impl Shader {
         self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
     }
 
+    /// An emulated mesh program ([`Shader::mesh_emu`]): the scratch buffer
+    /// ([`mesh_scratch_slot`]) as a writable raw buffer and the group's
+    /// first byte in it, made in the entry block the first time.
+    fn mesh_emu_at(&mut self) -> (V, V) {
+        let emu = self.mesh_emu.expect("an emulated mesh program");
+        if let Some(at) = emu.at {
+            return at;
+        }
+        let e = self.entry;
+        let slot = self.m.i32(mesh_scratch_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op_native(e, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        // (a raw buffer, writable)
+        let h = self.annotate(e, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        // The group as the host dispatched it (its part of the dispatch):
+        // its place in the scratch buffer, which holds one part at a time.
+        let x = self.m.i32(0);
+        let group = self.op_native(e, "groupId.i32", Attr::ReadNone, self.t.i32, 94, &[x]);
+        let bytes = self.m.i32(emu.layout.group_bytes());
+        let base = self.m.bin(e, super::bitcode::Bin::Mul, group, bytes);
+        if let Some(emu) = &mut self.mesh_emu {
+            emu.at = Some((h, base));
+        }
+        (h, base)
+    }
+
+    /// An emulated mesh program's output op (`setMeshOutputCounts`,
+    /// `emitIndices`, `storeVertexOutput`, `storePrimitiveOutput`) as stores
+    /// to its group's place in the scratch buffer ([`MeshLayout`]).
+    fn mesh_emu_op(&mut self, block: usize, name: &str, opcode: u32, args: &[V]) -> V {
+        use super::bitcode::Bin;
+        let layout = self.mesh_emu.expect("an emulated mesh program").layout;
+        let (h, base) = self.mesh_emu_at();
+        let i32t = self.t.i32;
+        let undef_i32 = self.m.undef(i32t);
+        let void = self.t.void;
+        // `base + index * stride + offset`, in `block`.
+        let place = |s: &mut Self, index: V, stride: u32, offset: u32| {
+            let stride = s.m.i32(stride);
+            let scaled = s.m.bin(block, Bin::Mul, index, stride);
+            let at = s.m.bin(block, Bin::Add, base, scaled);
+            let offset = s.m.i32(offset);
+            s.m.bin(block, Bin::Add, at, offset)
+        };
+        let store = |s: &mut Self, at: V, ty: &str, values: [V; 4], mask: u8| {
+            let (mask, align) = (s.m.i8(mask), s.m.i32(4));
+            let [a, b, c, d] = values;
+            s.op_native(
+                block,
+                &format!("rawBufferStore.{ty}"),
+                Attr::NoUnwind,
+                void,
+                140,
+                &[h, at, undef_i32, a, b, c, d, mask, align],
+            )
+        };
+        match opcode {
+            // setMeshOutputCounts(vertices, primitives): the header.
+            168 => {
+                let at = self.m.i32(0);
+                let at = self.m.bin(block, Bin::Add, base, at);
+                store(self, at, "i32", [args[0], args[1], undef_i32, undef_i32], 0b11)
+            }
+            // emitIndices(primitive, i0, i1, i2).
+            169 => {
+                let at = place(self, args[0], layout.primitive_stride(), layout.primitives_at());
+                let z = self.m.i32(0);
+                store(self, at, "i32", [args[1], args[2], args[3], z], 0b1111)
+            }
+            // store{Vertex,Primitive}Output(element, row, column, value, index).
+            _ => {
+                let element = self.m.int_value(args[0]).expect("a constant output element") as u32;
+                let column = self.m.int_value(args[2]).expect("a constant output column") as u32 & 3;
+                let (stride, first) = if opcode == 171 {
+                    (layout.vertex_stride(), layout.vertices_at())
+                } else {
+                    (layout.primitive_stride(), layout.primitives_at() + 16)
+                };
+                let at = place(self, args[4], stride, first + 16 * element + 4 * column);
+                let ty = if name.ends_with(".f32") { "f32" } else { "i32" };
+                let undef = if ty == "f32" { self.m.undef(self.t.f32) } else { undef_i32 };
+                store(self, at, ty, [args[3], undef, undef, undef], 0b1)
+            }
+        }
+    }
+
     /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable
     /// raw buffer, made in `block`.
     pub fn mesh_report_handle(&mut self, block: usize) -> V {
@@ -1046,6 +1227,13 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // An emulated mesh program is a compute program: its outputs went to
+        // the scratch buffer, and it declares no signatures.
+        if self.mesh_emu.is_some() {
+            self.mesh = None;
+            self.outputs.clear();
+            self.prims.clear();
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a

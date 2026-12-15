@@ -119,6 +119,7 @@ pub mod host;
 mod interphigh;
 mod lower;
 mod made;
+mod meshemu;
 mod meshexact;
 mod own_bits;
 mod postfx;
@@ -144,6 +145,10 @@ pub use lower::{
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
+pub use lower::{has_mesh_shaders, set_host_mesh_shaders};
+pub use meshemu::{mesh_emu_layout, mesh_emu_vs};
+pub(crate) use meshemu::mesh_layout;
+pub use shader::{MeshLayout, mesh_scratch_slot};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
     PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,

@@ -3274,6 +3274,35 @@ pub fn has_barycentrics() -> bool {
     HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU has mesh shaders (`D3D12_OPTIONS7.MeshShaderTier`;
+/// unknown: taken as yes).
+static HOST_MESH_SHADERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`has_mesh_shaders`] as given.
+    pub(super) static TEST_MESH_SHADERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host has mesh shaders. Without (AMD GCN:
+/// Vega, Polaris; NVIDIA before Turing), a mesh program is lowered as a
+/// compute program of the same thread group that stores its vertices and
+/// primitives in the scratch buffer (`shader::MeshLayout`), and the host
+/// draws them with a vertex program made for the pipeline
+/// ([`super::mesh_emu_vs`]).
+pub fn set_host_mesh_shaders(on: bool) {
+    HOST_MESH_SHADERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host has mesh shaders ([`set_host_mesh_shaders`]).
+pub fn has_mesh_shaders() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_SHADERS.get() {
+        return on;
+    }
+    HOST_MESH_SHADERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host GPU's `WaveLaneCountMax` (`0` when unknown).
 pub fn host_max_wave() -> u32 {
     #[cfg(test)]
@@ -4016,6 +4045,13 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if !has_mesh_shaders() {
+                s.mesh_emu = Some(super::shader::MeshEmu::new(super::mesh_layout(
+                    x.outputs.len(),
+                    x.prims.len(),
+                    ms,
+                )));
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -5282,9 +5318,15 @@ impl<'a> Lower<'a> {
             }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                let Val::I32(mut g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
+                // Emulated: the host runs a large dispatch in parts, each
+                // with the groups before it here.
+                if self.s.mesh_emu.is_some() {
+                    let base = self.host_word(RootType::Other(super::shader::USER_GROUP_BASE), 0, 0);
+                    g = self.s.m.bin(self.s.entry, Bin::Add, g, base);
+                }
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -8157,10 +8199,14 @@ impl<'a> Lower<'a> {
         let tight = self.mesh_mode == MeshExact::Off && threads != 0
             && self.s.threads == Some([threads, 1, 1])
             && *BOUNDS.get_or_init(|| env_switch_on("LARP_MESH_THREAD_BOUNDS"));
-        if tight || !fits(mesh) {
+        // An emulated program's outputs go to the scratch buffer, which has
+        // no 32 KiB limit: its elements stay as the signature has them (the
+        // vertex program the host makes reads them by their place there).
+        let emulated = self.s.mesh_emu.is_some();
+        if tight || (!emulated && !fits(mesh)) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            if !fits(mesh) {
+            if !emulated && !fits(mesh) {
                 let links = MESH_INPUTS.with_borrow(|ps| linked_exports(outputs, ps));
                 let mut linked = outputs.clone();
                 for (e, &(_, cols)) in linked.iter_mut().zip(&links) {

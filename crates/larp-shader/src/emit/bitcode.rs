@@ -366,6 +366,20 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// For tests: the calls to functions whose name starts with `prefix`, with
+    /// their arguments (the opcode first for `dx.op` calls).
+    #[cfg(test)]
+    pub(crate) fn calls_to(&self, prefix: &str) -> Vec<Vec<V>> {
+        self.blocks
+            .iter()
+            .flat_map(|b| b.body.iter())
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name.starts_with(prefix) => Some(args.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Records `ballot` (a `waveActiveBallot` of a host wave of 64 lanes) as one whose words
     /// are read as a console wave of 32 lanes reads them: `upper` says whether the lane is
     /// in lanes 32-63, whose console wave's bits are the ballot's second word.
