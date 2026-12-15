@@ -3246,6 +3246,34 @@ pub fn host_wave64_only() -> bool {
     }
 }
 
+/// Whether the host GPU has `SV_Barycentrics` and `GetAttributeAtVertex`
+/// (`D3D12_OPTIONS3.BarycentricsSupported`; unknown: taken as yes).
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`has_barycentrics`] as given.
+    pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host has barycentrics. Without (AMD GCN: Vega,
+/// Polaris), a pixel program's interpolation with computed weights is the hardware's own
+/// interpolation, and the per-vertex values it reads (P10, P20) are zero: the pipeline is
+/// made, which it is not with `SV_Barycentrics` (`E_INVALIDARG`). From
+/// bymsec/victory-rx580's (Old Wolf's) RX 580 path.
+pub fn set_host_barycentrics(on: bool) {
+    HOST_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host has barycentrics ([`set_host_barycentrics`]).
+pub fn has_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARYCENTRICS.get() {
+        return on;
+    }
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host GPU's `WaveLaneCountMax` (`0` when unknown).
 pub fn host_max_wave() -> u32 {
     #[cfg(test)]
@@ -4108,6 +4136,20 @@ impl<'a> Lower<'a> {
             color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+                if !has_barycentrics() {
+                    // Without barycentrics a first half paired with an interpolation would
+                    // read `SV_Barycentrics`, or interpolate one input two ways: the pair is
+                    // the hardware's interpolation (Old Wolf, RX 580).
+                    for (_, i) in &x.io.interps {
+                        if let Interp::Interpolated { first, .. } = i {
+                            for s in first {
+                                if matches!(m.get(s), Some(Interp::Weighted { .. })) {
+                                    m.remove(s);
+                                }
+                            }
+                        }
+                    }
+                }
                 // A first half whose result is also read as data (an f16 second half keeps
                 // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
@@ -5443,6 +5485,10 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        // no `SV_Barycentrics` on the host: zero weights (Old Wolf, RX 580)
+        if !has_barycentrics() {
+            return Val::I32(self.s.m.i32(0));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -15778,6 +15824,12 @@ impl<'a> Lower<'a> {
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
             Interp::Vertex { attribute, vertex } if self.interpolated(attribute.row) => {
+                // without `GetAttributeAtVertex`: zero (Old Wolf, RX 580)
+                if !has_barycentrics() {
+                    let zero = self.s.m.i32(0);
+                    self.write(inst, Reg::V(reg), zero, None);
+                    return Ok(());
+                }
                 let one = Some(self.s.m.f32(1f32.to_bits()));
                 let (i, j) = if vertex == 0 {
                     (one, None)
@@ -15789,6 +15841,29 @@ impl<'a> Lower<'a> {
             Interp::Vertex { .. } => return Err("a non-provoking vertex value"),
             // A half of an interpolation with computed i or j: P0 + i P10,
             // or the old dst (f16: the third operand) + j P20.
+            // without barycentrics: the hardware's interpolation of the attribute, in the
+            // mode the program interpolates it in elsewhere (Old Wolf, RX 580)
+            Interp::Weighted { attribute } if !has_barycentrics() => {
+                let mode = self
+                    .x
+                    .io
+                    .interps
+                    .iter()
+                    .find_map(|(_, i)| match *i {
+                        Interp::Interpolated { attribute: a, barycentric, .. } if a.row == attribute.row => {
+                            interp_mode(barycentric)
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        self.find_input(attribute.row, attribute.channel).and_then(|(id, _)| {
+                            let mode = self.s.inputs[id].interp;
+                            (mode != 0).then_some(mode)
+                        })
+                    })
+                    .unwrap_or(2);
+                (attribute, Eval::Mode(mode))
+            }
             Interp::Weighted { attribute } if name.starts_with("v_interp_p1") => {
                 let i = Some(float(self, src)?);
                 (
@@ -15918,6 +15993,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if !has_barycentrics() {
+            return false;
+        }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
@@ -15958,6 +16036,14 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
+        if !has_barycentrics() {
+            // no `GetAttributeAtVertex`: the provoking vertex's value (Old Wolf, RX 580)
+            let _ = (p0, i, j);
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => Ok(x),
+                _ => Err("an input"),
+            };
+        }
         let v0 = self.vertex_input(id, col, 0);
         let c = self.cur;
         let mut acc = p0.then_some(v0);

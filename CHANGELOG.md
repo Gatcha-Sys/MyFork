@@ -4,6 +4,11 @@
 
 **The shader cache rebuilds once.** The translator changed, so every GPU translates its shaders again on first start.
 
+### Pixel programs without barycentrics (from Old Wolf)
+- **Why pipelines were refused on Vega:** AMD's driver for GCN has no `SV_Barycentrics` / `GetAttributeAtVertex`. Every pixel program that read them was refused with `E_INVALIDARG` (`host pipeline: refused ... 0x80070057`).
+- **Fallback:** Where `D3D12_OPTIONS3.BarycentricsSupported` is false, an interpolation with computed weights becomes the hardware's own interpolation, a per-vertex value (P10/P20) becomes zero, and a raw barycentric read becomes zero. This is ported from bymsec/victory-rx580 (Old Wolf), which does the same on the RX 580. It is an approximation, so some surfaces can shade slightly differently.
+- **`LARP_BARYCENTRICS`:** Set `0` or `1` to override the detection. The shader cache and the pipeline manifest key on it, and the log line `host device: features the translations use` lists what the GPU reports.
+
 ### Legacy barriers where the driver has no enhanced barriers
 - **Why Vega was refused:** AMD's Windows driver for Vega does not report D3D12 enhanced barriers (`EnhancedBarriersSupported`), which the layer required. Vega 64 stopped with `VODKA requires Direct3D 12 enhanced barriers (0x887A0004)`.
 - **Legacy path:** On such a device the layer now starts, and records every barrier group as legacy `ResourceBarrier`s (`crates/larp-gpu/src/legacy.rs`). A texture barrier becomes a transition between the states its two layouts stand for, subresource by subresource. Global and buffer barriers become UAV barriers. Textures and buffers that were created in a layout are created in the matching state with the legacy calls. Relaxed format casting is off on this path.

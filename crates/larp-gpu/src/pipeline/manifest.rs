@@ -733,6 +733,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     // (and whether console waves of 32 run two to a host wave of 64: AMD GCN)
     hash.update(&[u8::from(larp_shader::emit::host_wave64_only())]);
+    hash.update(&[u8::from(larp_shader::emit::has_barycentrics())]);
     hash.update(&float_bits.to_le_bytes());
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);

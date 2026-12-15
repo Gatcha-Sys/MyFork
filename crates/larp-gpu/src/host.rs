@@ -2375,6 +2375,34 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
+            // `SV_Barycentrics` / `GetAttributeAtVertex` (AMD GCN has none: a pixel program that
+            // reads them is refused with E_INVALIDARG): without, the translator takes the
+            // hardware's interpolation (`LARP_BARYCENTRICS=0|1` overrides)
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let bary = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            let bary = match std::env::var("LARP_BARYCENTRICS").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no") => false,
+                Some("1" | "on" | "true" | "yes") => true,
+                _ => bary,
+            };
+            larp_shader::emit::set_host_barycentrics(bary);
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32);
+            tracing::info!(
+                barycentrics = o3.BarycentricsSupported.as_bool(),
+                barycentrics_used = bary,
+                view_instancing = o3.ViewInstancingTier.0,
+                rovs = o.ROVsSupported.as_bool(),
+                typed_uav_loads = o.TypedUAVLoadAdditionalFormats.as_bool(),
+                vp_rt_index_from_vs = o.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation.as_bool(),
+                stencil_ref = o.PSSpecifiedStencilRefSupported.as_bool(),
+                conservative_raster = o.ConservativeRasterizationTier.0,
+                legacy_barriers = crate::legacy::on(),
+                "host device: features the translations use"
+            );
             if larp_shader::emit::host_wave64_only() {
                 tracing::info!(
                     "host device: no waves of 32 lanes (AMD GCN); console waves of 32 run two to a \
