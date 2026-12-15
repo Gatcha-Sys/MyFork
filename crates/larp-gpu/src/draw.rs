@@ -710,6 +710,10 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// The side of the mesh emulation's scratch buffer (`crate::meshemu`)
+    /// the list's last emulated mesh part wrote; none: no part yet in this
+    /// list, so the next waits for all earlier work on the buffer first.
+    mesh_side: Option<u32>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -4113,6 +4117,7 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            mesh_side,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -4213,6 +4218,7 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
+        *mesh_side = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -7515,10 +7521,12 @@ impl State {
     }
 
     /// A mesh dispatch of `x` groups on a host without mesh shaders
-    /// (`crate::meshemu`), in parts the scratch buffer holds: the mesh
-    /// program as a compute program with the title's graphics roots, a
+    /// (`crate::meshemu`), in parts a side of the scratch buffer holds: the
+    /// mesh program as a compute program with the title's graphics roots, a
     /// barrier, and a draw of `p`, three vertices for each primitive a group
-    /// may have, one instance a group. False if a part could not be bound.
+    /// may have, one instance a group. The parts take the buffer's sides in
+    /// turn (`crate::meshemu::groups_per_part`): only a list's first waits
+    /// for earlier work on the buffer. False if a part could not be bound.
     fn dispatch_mesh_emulated(
         &mut self,
         list: &HostList,
@@ -7536,9 +7544,17 @@ impl State {
         }
         let barrier = [crate::host::uav_barrier_for(scratch)];
         let vertices = emulated.layout.vertices_per_group();
+        let words = emulated.half.words;
         let mut base = 0;
         while base < x {
             let n = (x - base).min(per);
+            // Without the words (none of the title's programs), side 0 and
+            // a barrier before every part, as one side has.
+            let (side, wait) = match words {
+                Some(_) => (crate::meshemu::side_after(self.mesh_side), self.mesh_side.is_none()),
+                None => (0, true),
+            };
+            let first = side * per;
             // The compute half reads the roots the title set for its graphics
             // stages: bound with them in the compute place.
             self.swap_bind_points();
@@ -7552,19 +7568,28 @@ impl State {
             // SAFETY: an open list with the compute half bound; the scratch
             // buffer lives for the run.
             unsafe {
-                // The last part's draws read the scratch buffer: done first.
-                list.list.ResourceBarrier(&barrier);
-                match emulated.half.cs.group_base {
-                    Some((param, dword)) if base != 0 => {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch(n, 1, 1);
-                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
-                        self.sent.forget(true, param);
-                    }
-                    _ => list.list.Dispatch(n, 1, 1),
+                // A list's first part: earlier work on the buffer done first
+                // (later ones: the last barrier ordered the draw that read
+                // this side).
+                if wait {
+                    list.list.ResourceBarrier(&barrier);
+                }
+                // The part's groups before it and its side's first place
+                // (0, as the bind set them, otherwise).
+                let group = emulated.half.cs.group_base.filter(|_| base != 0);
+                let place = words.map(|w| (w.param, w.scratch)).filter(|_| first != 0);
+                let set = [(group, base), (place, first)];
+                for ((param, dword), value) in set.iter().filter_map(|&(w, v)| Some((w?, v))) {
+                    list.list.SetComputeRoot32BitConstant(param, value, dword);
+                }
+                list.list.Dispatch(n, 1, 1);
+                for ((param, dword), _) in set.iter().filter_map(|&(w, v)| Some((w?, v))) {
+                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    self.sent.forget(true, param);
                 }
                 list.list.ResourceBarrier(&barrier);
             }
+            self.mesh_side = Some(side);
             inc_dispatched();
             if !self.prepare_with(
                 list,
@@ -7581,7 +7606,9 @@ impl State {
                 if topology != Some(4) {
                     list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 }
-                list.list.DrawInstanced(vertices, n, 0, 0);
+                // (the side's first group: the vertex program adds the
+                // whole groups its vertex number passes to the instance)
+                list.list.DrawInstanced(vertices, n, vertices * first, 0);
             }
             // The title's own topology back for its next draws.
             self.host_topology = Some(4);
@@ -7642,9 +7669,19 @@ impl State {
             return false;
         }
         let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-        let Some((converted, at, layout)) =
-            crate::meshemu::convert(list, (&args.buffer, offset), count_arg, (stride, max), per, vertices)
-        else {
+        // Round 0 takes the side after the list's last part; the rounds take
+        // the sides in turn, as parts do.
+        let first_side = crate::meshemu::side_after(self.mesh_side);
+        let mut wait = self.mesh_side.is_none();
+        let Some((converted, at, layout)) = crate::meshemu::convert(
+            list,
+            (&args.buffer, offset),
+            count_arg,
+            (stride, max),
+            per,
+            vertices,
+            first_side,
+        ) else {
             once!(max, stride, "mesh emulation: an indirect mesh execution's records not converted (dropped)");
             return false;
         };
@@ -7671,8 +7708,12 @@ impl State {
             // converted records and the scratch buffer live for the run; the
             // signature is of the half's root signature.
             unsafe {
-                // The last round's draws read the scratch buffer: done first.
-                list.list.ResourceBarrier(&barrier);
+                // A list's first part: earlier work on the buffer done first
+                // (later ones: the last barrier ordered the draws that read
+                // this side).
+                if std::mem::take(&mut wait) {
+                    list.list.ResourceBarrier(&barrier);
+                }
                 list.list.ExecuteIndirect(
                     &indirect.signature,
                     layout.records_per_round(),
@@ -7685,6 +7726,7 @@ impl State {
             }
             // (The records set the two words; the next bind sends them again.)
             self.sent.forget(true, indirect.param);
+            self.mesh_side = Some((first_side + k) & 1);
             inc_dispatched();
             if !self.prepare_with(
                 list,

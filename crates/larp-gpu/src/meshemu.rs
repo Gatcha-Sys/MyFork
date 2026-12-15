@@ -11,15 +11,17 @@
 //! compute program, bound with the title's graphics roots, and a graphics
 //! pipeline of a vertex program made for it
 //! (`larp_shader::emit::mesh_emu_vs`) and the title's pixel program. A mesh
-//! dispatch runs in parts the scratch buffer holds: the compute part, a
-//! barrier, a draw of three vertices for each primitive a group may have,
-//! one instance a group (`crate::draw` `dispatch_mesh`).
-//!
+//! dispatch runs in parts a side of the scratch buffer holds: the compute
+//! part, a barrier, a draw of three vertices for each primitive a group may
+//! have, one instance a group (`crate::draw` `dispatch_mesh`). A list's
+//! parts take the buffer's two sides in turn, so a part's compute half may
+//! run while the last part is still drawn, and only the first part of a
+//! list waits for earlier work on the buffer ([`groups_per_part`]).
 //!
 //! An indirect mesh execution's group counts lie in GPU memory. A pass of
 //! ours ([`convert`]) reads its records there and lays their groups one
-//! after another over [`indirect_rounds`] rounds of the scratch buffer,
-//! each round as many groups as a part holds: for each round, a record of
+//! after another over [`indirect_rounds`] rounds, each a side of the
+//! scratch buffer (the sides in turn, as parts take them): for each round, a record of
 //! each title record it covers, a dispatch of the compute half (with its
 //! first place in the buffer and the groups of its record before it, set
 //! by the record: [`Half::indirect`]) and a draw of one instance whose
@@ -30,7 +32,7 @@
 //! `LARP_MESH_EMULATION=0` turns it off (mesh pipelines are refused, as
 //! before); `LARP_MESH_SCRATCH_MB` sizes the scratch buffer (default 64,
 //! 8 to 512); `LARP_MESH_INDIRECT_ROUNDS` sets the rounds of an indirect
-//! execution (default 4, 1 to 16).
+//! execution (default 8, 1 to 16).
 
 use std::sync::OnceLock;
 
@@ -42,9 +44,9 @@ use windows::core::s;
 use crate::host::{HostList, host};
 use crate::hostmem::Pool;
 
-/// The scratch buffer's size without `LARP_MESH_SCRATCH_MB`: 64 MiB, a part
-/// of about three thousand groups of the title's usual size (20 KiB), on a
-/// card of 8 GiB.
+/// The scratch buffer's size without `LARP_MESH_SCRATCH_MB`: 64 MiB, two
+/// sides of a part of about 1,600 groups of the title's usual size
+/// (20 KiB) each, on a card of 8 GiB.
 const DEFAULT_MB: u64 = 64;
 
 /// `LARP_MESH_EMULATION`: on unless `0`, `off`, `false` or `no`.
@@ -124,12 +126,25 @@ pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32)
     }
 }
 
-/// The groups of a mesh dispatch one part runs: as many as the scratch
-/// buffer holds, at most the host's 65,535 (0: a group larger than the
-/// buffer).
+/// The groups of a mesh dispatch one part runs: as many as one side of the
+/// scratch buffer holds, at most the host's 65,535 (0: a group larger than
+/// a side).
+///
+/// The buffer has two sides, and a list's parts take them in turn
+/// ([`side_after`]): a part's compute half writes one side while the last
+/// part's draw may still read the other, so one barrier (between a part's
+/// dispatch and its draw) orders both the part's own draw and the next
+/// part but one, which writes the side that draw read.
 pub(crate) fn groups_per_part(layout: &larp_shader::emit::MeshLayout) -> u32 {
-    let per = scratch_bytes() / u64::from(layout.group_bytes().max(1));
+    let per = scratch_bytes() / 2 / u64::from(layout.group_bytes().max(1));
     per.min(65_535) as u32
+}
+
+/// The side a list's next part writes after one that wrote `last` (none:
+/// no part yet in the list, which then waits for all earlier work on the
+/// buffer first): the other one.
+pub(crate) fn side_after(last: Option<u32>) -> u32 {
+    last.map_or(0, |s| 1 - (s & 1))
 }
 
 /// The compute half of an emulated mesh pipeline and its scratch layout.
@@ -143,7 +158,30 @@ pub(crate) struct Emulated {
 /// first).
 pub(crate) struct Half {
     pub(crate) cs: crate::pipeline::host::HostPipeline,
+    /// Where its two words are ([`Words`]; none: its program lacks one, and
+    /// its parts all take side 0, each behind a barrier of its own).
+    pub(crate) words: Option<Words>,
     indirect: OnceLock<Option<Indirect>>,
+}
+
+/// The root parameter and the dwords of a compute half's first group place
+/// in the scratch buffer (`larp_shader::emit::USER_MESH_SCRATCH_BASE`) and
+/// of the groups of its record before it (`USER_GROUP_BASE`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Words {
+    pub(crate) param: u32,
+    pub(crate) scratch: u32,
+    pub(crate) group: u32,
+}
+
+fn words(cs: &crate::pipeline::host::HostPipeline) -> Option<Words> {
+    use larp_shader::RootType;
+    use larp_shader::emit::{USER_GROUP_BASE, USER_MESH_SCRATCH_BASE};
+    let stage = cs.stages.first()?;
+    let (param, _) = stage.user_data?;
+    let words = &stage.translated().host.user_data;
+    let word = |code| words.iter().find(|u| u.root == RootType::Other(code)).map(|u| u.index);
+    Some(Words { param, scratch: word(USER_MESH_SCRATCH_BASE)?, group: word(USER_GROUP_BASE)? })
 }
 // SAFETY: as host pipelines are kept for every thread (`crate::pipeline::make`): D3D12
 // pipelines, root signatures and command signatures are free-threaded, and a half is never
@@ -176,7 +214,7 @@ impl Half {
     pub(crate) fn indirect(&self) -> Option<&Indirect> {
         self.indirect
             .get_or_init(|| {
-                let made = indirect_signature(&self.cs);
+                let made = self.words.and_then(|w| indirect_signature(&self.cs, w));
                 if made.is_none() {
                     tracing::warn!(
                         pipeline = %self.cs.name,
@@ -189,14 +227,8 @@ impl Half {
     }
 }
 
-fn indirect_signature(cs: &crate::pipeline::host::HostPipeline) -> Option<Indirect> {
-    use larp_shader::RootType;
-    use larp_shader::emit::{USER_GROUP_BASE, USER_MESH_SCRATCH_BASE};
-    let stage = cs.stages.first()?;
-    let (param, _) = stage.user_data?;
-    let words = &stage.translated().host.user_data;
-    let word = |code| words.iter().find(|u| u.root == RootType::Other(code)).map(|u| u.index);
-    let (scratch, group) = (word(USER_MESH_SCRATCH_BASE)?, word(USER_GROUP_BASE)?);
+fn indirect_signature(cs: &crate::pipeline::host::HostPipeline, words: Words) -> Option<Indirect> {
+    let Words { param, scratch, group } = words;
     let constant = |dest| D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
         Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
@@ -248,21 +280,23 @@ pub(crate) fn compute_half(
         return Some(made.clone());
     }
     // (made outside the lock: two threads may make one each, the first kept)
-    let made = std::sync::Arc::new(Half { cs: make()?, indirect: OnceLock::new() });
+    let cs = make()?;
+    let made = std::sync::Arc::new(Half { words: words(&cs), cs, indirect: OnceLock::new() });
     let mut halves = HALVES.lock().unwrap_or_else(|e| e.into_inner());
     Some(halves.get_or_insert_with(Default::default).entry(key).or_insert(made).clone())
 }
 
-/// `LARP_MESH_INDIRECT_ROUNDS`: the rounds of the scratch buffer an
-/// indirect execution's groups may take (default 4, 1 to [`MOST_ROUNDS`]).
-/// Each round costs two barriers whether its groups fill it or not.
+/// `LARP_MESH_INDIRECT_ROUNDS`: the rounds (each a side of the scratch
+/// buffer, the sides in turn) an indirect execution's groups may take
+/// (default 8, 1 to [`MOST_ROUNDS`]). Each round costs a barrier whether its
+/// groups fill it or not.
 pub(crate) fn indirect_rounds() -> u32 {
     static ROUNDS: OnceLock<u32> = OnceLock::new();
     *ROUNDS.get_or_init(|| {
         std::env::var("LARP_MESH_INDIRECT_ROUNDS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .map_or(4, |n| n.clamp(1, MOST_ROUNDS))
+            .map_or(8, |n| n.clamp(1, MOST_ROUNDS))
     })
 }
 
@@ -377,7 +411,7 @@ fn make_converter() -> windows::core::Result<Converter> {
     let root = crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 8),
+            crate::host::root_param_constants(0, 9),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -399,8 +433,9 @@ fn make_converter() -> windows::core::Result<Converter> {
 /// Records, in `list`, the conversion of an indirect mesh execution's
 /// `records` records of `stride` bytes at `src` (its count at `count`, if
 /// any) into a place of the list's indirect scratch buffer of its own, for
-/// a program whose groups take `per` groups a round and draw `vertices`
-/// vertices each, and the barrier before the executions read it. The
+/// a program whose groups take `per` groups a round (a side of the scratch
+/// buffer, round 0 side `first_side`, the sides in turn) and draw
+/// `vertices` vertices each, and the barrier before the executions read it. The
 /// buffer, the place's first byte and its layout; none, with nothing
 /// recorded, if it does not fit. Replaces the list's compute root signature
 /// and pipeline (callers bind theirs after).
@@ -411,6 +446,7 @@ pub(crate) fn convert(
     (stride, records): (u32, u32),
     per: u32,
     vertices: u32,
+    first_side: u32,
 ) -> Option<(ID3D12Resource, u64, Converted)> {
     if stride < 12 || !stride.is_multiple_of(4) || !src_at.is_multiple_of(4) {
         return None;
@@ -438,6 +474,7 @@ pub(crate) fn convert(
         layout.rounds,
         layout.dispatch_at,
         layout.draw_at,
+        first_side & 1,
     ];
     list.note_gpu_work();
     #[cfg(feature = "diagnostics")]
@@ -474,7 +511,29 @@ mod tests {
         };
         let per = groups_per_part(&layout);
         assert!(per > 0);
-        assert!(u64::from(per) * u64::from(layout.group_bytes()) <= scratch_bytes());
-        assert!(u64::from(per + 1) * u64::from(layout.group_bytes()) > scratch_bytes() || per == 65_535);
+        // A side each: both sides' groups in the buffer.
+        assert!(2 * u64::from(per) * u64::from(layout.group_bytes()) <= scratch_bytes());
+        assert!(2 * u64::from(per + 1) * u64::from(layout.group_bytes()) > scratch_bytes() || per == 65_535);
+    }
+
+    #[test]
+    fn a_lists_parts_take_the_sides_in_turn() {
+        assert_eq!(side_after(None), 0);
+        assert_eq!(side_after(Some(0)), 1);
+        assert_eq!(side_after(Some(1)), 0);
+    }
+
+    #[test]
+    fn a_conversion_keeps_to_its_bytes() {
+        let c = Converted::new(8, 100).expect("fits");
+        assert_eq!(c.rounds, 8);
+        let (count, dispatches, draws) = c.round(7);
+        assert_eq!(count, 28);
+        assert!(dispatches < draws && draws + 100 * u64::from(DRAW_WORDS) * 4 <= c.bytes());
+        // Fewer rounds where they would pass the bytes; none where one does.
+        let wide = Converted::new(16, 20_000).expect("one round fits");
+        assert!(wide.rounds < 16 && wide.bytes() <= MOST_CONVERTED + 64);
+        assert!(Converted::new(4, 1 << 20).is_none());
+        assert!(Converted::new(4, 0).is_none());
     }
 }

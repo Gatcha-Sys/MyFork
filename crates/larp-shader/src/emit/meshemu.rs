@@ -76,8 +76,10 @@ pub const MESH_EMU_MOST_ROUNDS: u32 = 16;
 /// the records of an indirect mesh execution into the emulation's: its
 /// constants (`b0`) are the record stride in words, the records, whether a
 /// count (`t1`, its first word) bounds them, the groups a round holds, the
-/// vertex program's vertices a group, the rounds, and the words where the
-/// dispatch and the draw records begin. It writes (`u0`, words) each round's
+/// vertex program's vertices a group, the rounds, the words where the
+/// dispatch and the draw records begin, and the side of the scratch buffer
+/// round 0 takes (round k takes side `(side0 + k) & 1`, whose first group
+/// place is `side * per`). It writes (`u0`, words) each round's
 /// count of records from word 0, then round k's dispatch records from
 /// `dispatch_at + k * records * 5`, its draw records from
 /// `draw_at + k * records * 4`. The title's records are at `t0`.
@@ -101,6 +103,7 @@ cbuffer Convert : register(b0) {
     uint rounds;
     uint dispatch_at;
     uint draw_at;
+    uint side0;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -165,8 +168,9 @@ void main(uint gi : SV_GroupIndex) {
                     uint a = max(start, lo);
                     uint m = min(end, hi) - a;
                     uint j = k * records + r - firsts[k];
+                    uint place = ((side0 + k) & 1u) * per + a - lo;
                     uint d = dispatch_at + j * 5u;
-                    dst[d] = a - lo;
+                    dst[d] = place;
                     dst[d + 1u] = a - start;
                     dst[d + 2u] = m;
                     dst[d + 3u] = 1u;
@@ -174,7 +178,7 @@ void main(uint gi : SV_GroupIndex) {
                     uint w = draw_at + j * 4u;
                     dst[w] = vertices * m;
                     dst[w + 1u] = 1u;
-                    dst[w + 2u] = vertices * (a - lo);
+                    dst[w + 2u] = vertices * place;
                     dst[w + 3u] = 0u;
                 }
             }
@@ -702,6 +706,7 @@ mod tests {
         per: u32,
         vertices: u32,
         rounds: u32,
+        side0: u32,
     }
 
     /// Where a case's conversion writes, in words: as the host lays it out.
@@ -770,10 +775,11 @@ mod tests {
                         let a = start.max(lo);
                         let m = end.min(hi) - a;
                         let j = k * records + r - firsts[k as usize];
+                        let place = ((c.side0 + k) & 1) * c.per + a - lo;
                         let d = (dispatch_at + j * MESH_EMU_DISPATCH_WORDS) as usize;
-                        dst[d..d + 5].copy_from_slice(&[a - lo, a - start, m, 1, 1]);
+                        dst[d..d + 5].copy_from_slice(&[place, a - start, m, 1, 1]);
                         let w = (draw_at + j * MESH_EMU_DRAW_WORDS) as usize;
-                        dst[w..w + 4].copy_from_slice(&[c.vertices * m, 1, c.vertices * (a - lo), 0]);
+                        dst[w..w + 4].copy_from_slice(&[c.vertices * m, 1, c.vertices * place, 0]);
                     }
                 }
             }
@@ -806,8 +812,8 @@ mod tests {
 
     /// What the emulation must make of a case: every group of every record
     /// the title counts drawn once, in title order, while the rounds hold
-    /// them; each round's places apart, within the round, and its draw on
-    /// its dispatch's places.
+    /// them; each round's places apart, within the round's side of the
+    /// buffer (the sides in turn), and its draw on its dispatch's places.
     fn check(c: &Case, dst: &[u32]) {
         let n = c.count.map_or(c.records.len(), |k| c.records.len().min(k as usize));
         let groups: Vec<u32> = c
@@ -821,7 +827,8 @@ mod tests {
         let mut drawn: Vec<Vec<u32>> = groups.iter().map(|&x| vec![0; x as usize]).collect();
         for (k, round) in rounds_of(c, dst).into_iter().enumerate() {
             let lo = k as u32 * c.per;
-            let mut next = 0;
+            let side = ((c.side0 + k as u32) & 1) * c.per;
+            let mut next = side;
             let mut last = 0;
             for (dispatch, draw) in round {
                 let [place, before, m, y, z] = dispatch;
@@ -830,12 +837,13 @@ mod tests {
                 if m == 0 {
                     continue;
                 }
-                // In order, apart, within the round.
+                // In order, apart, within the round's side.
                 assert_eq!(place, next, "round {k}: places one after another");
                 next = place + m;
-                assert!(next <= c.per);
-                let r = starts.iter().rposition(|&s| s <= lo + place).expect("a record");
-                let r = (r..groups.len()).find(|&r| groups[r] > before && starts[r] + before == lo + place).expect("its record");
+                assert!(next <= side + c.per);
+                let at = lo + place - side;
+                let r = starts.iter().rposition(|&s| s <= at).expect("a record");
+                let r = (r..groups.len()).find(|&r| groups[r] > before && starts[r] + before == at).expect("its record");
                 assert!(r >= last, "title order");
                 last = r;
                 for g in before..before + m {
@@ -860,9 +868,16 @@ mod tests {
             seed
         };
         let mut out = vec![
-            Case { records: vec![[7, 1, 1]], count: None, per: 100, vertices: 384, rounds: 4 },
+            Case { records: vec![[7, 1, 1]], count: None, per: 100, vertices: 384, rounds: 4, side0: 0 },
             // One spans the rounds, one is past the count.
-            Case { records: vec![[3, 1, 1], [250, 1, 1], [5, 1, 1]], count: Some(2), per: 100, vertices: 6, rounds: 2 },
+            Case {
+                records: vec![[3, 1, 1], [250, 1, 1], [5, 1, 1]],
+                count: Some(2),
+                per: 100,
+                vertices: 6,
+                rounds: 2,
+                side0: 1,
+            },
             // Unfilled slots, no groups in y, empty ones.
             Case {
                 records: vec![[u32::MAX, u32::MAX, u32::MAX], [4, 0, 1], [0, 1, 1], [9, 1, 1], [0, 1, 1]],
@@ -870,15 +885,23 @@ mod tests {
                 per: 9,
                 vertices: 3,
                 rounds: 3,
+                side0: 0,
             },
             // Nothing counted.
-            Case { records: vec![[5, 1, 1]; 3], count: Some(0), per: 10, vertices: 3, rounds: 4 },
+            Case { records: vec![[5, 1, 1]; 3], count: Some(0), per: 10, vertices: 3, rounds: 4, side0: 1 },
         ];
         for _ in 0..24 {
             let len = 1 + next() % 300;
             let records = (0..len).map(|_| [if next() % 7 == 0 { 0 } else { next() % 90 }, 1, 1]).collect();
             let count = (next() % 3 == 0).then(|| next() % (len + 20));
-            out.push(Case { records, count, per: 1 + next() % 2000, vertices: 3 * (1 + next() % 128), rounds: 1 + next() % 16 });
+            out.push(Case {
+                records,
+                count,
+                per: 1 + next() % 2000,
+                vertices: 3 * (1 + next() % 128),
+                rounds: 1 + next() % 16,
+                side0: next() & 1,
+            });
         }
         out
     }
@@ -975,7 +998,7 @@ mod tests {
                         D3D12_ROOT_PARAMETER {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                             Anonymous: D3D12_ROOT_PARAMETER_0 {
-                                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 8 },
+                                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 9 },
                             },
                             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
                         },
@@ -1074,6 +1097,7 @@ mod tests {
                     c.rounds,
                     dispatch_at,
                     draw_at,
+                    c.side0,
                 ];
                 // SAFETY: an open list of our own; every buffer lives
                 // until the queue has finished with it (waited below).
@@ -1085,7 +1109,7 @@ mod tests {
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &self.pso)
                         .expect("a list");
                     list.SetComputeRootSignature(&self.root);
-                    list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                    list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
                     list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
                     list.SetComputeRootShaderResourceView(2, count.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
