@@ -9,8 +9,11 @@
 //!
 //! - A texture barrier is a transition between the states of its two layouts
 //!   ([`state_of`]), legal for the texture's flags, subresource by subresource for a range
-//!   that is not all of them. UNDEFINED before (the title does not keep the contents) is taken
-//!   as the common state. Two layouts of one state are a UAV barrier where the state has
+//!   that is not all of them. UNDEFINED before (the title does not keep the contents) names
+//!   no state, but a legacy transition must name the one the texture is in: that is the
+//!   state the last barrier recorded here moved it to, or its creation's ([`STATES`],
+//!   `LARP_LEGACY_TRACK=0` takes the common state as before), and the common state for a
+//!   texture never seen. Two layouts of one state are a UAV barrier where the state has
 //!   unordered access, else nothing. The first half of a split barrier is dropped, its
 //!   second half recorded whole.
 //! - A global barrier, and a buffer barrier (the layer's, naming one buffer), are a UAV
@@ -22,8 +25,10 @@
 //!   (relaxed format casting, which needs enhanced barriers) are left out:
 //!   `crate::formatviews` makes no castable texture on such a host.
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -33,6 +38,28 @@ static LEGACY: AtomicBool = AtomicBool::new(false);
 
 /// Barriers recorded: groups converted, legacy barriers they became (for the log).
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The state each texture was last moved to, subresource by subresource, by its resource
+/// pointer: set by its creation here ([`committed`], [`placed`], [`reserved`]) and by every
+/// transition recorded here ([`texture`]), in the order they are recorded. A barrier from
+/// UNDEFINED starts at it. A resource made again at a freed one's address is set anew by
+/// its creation; one made elsewhere (a swap chain's buffers) is not known, and its
+/// UNDEFINED is the common state.
+static STATES: LazyLock<Mutex<HashMap<usize, Vec<i32>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// `LARP_LEGACY_TRACK=0`: an UNDEFINED layout before is the common state, as before
+/// [`STATES`].
+fn tracking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LEGACY_TRACK")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("legacy barriers: UNDEFINED before is the common state (LARP_LEGACY_TRACK=0)");
+        }
+        on
+    })
+}
 
 /// Whether the host has no enhanced barriers, so that this module records them as legacy
 /// barriers. `LARP_LEGACY_BARRIERS=1` asks for it on any host (to try the path on a card
@@ -132,6 +159,23 @@ fn initial(desc: &D3D12_RESOURCE_DESC, layout: D3D12_BARRIER_LAYOUT, heap: D3D12
     D3D12_RESOURCE_STATES(legal(desc.Flags, state_of(layout.0)))
 }
 
+/// A texture's subresources: mips × array slices (1 for a volume) × planes.
+fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    u32::from(desc.MipLevels.max(1)) * slices.max(1) * planes(desc.Format)
+}
+
+/// Notes the state a texture was made in ([`STATES`]); a buffer has none to keep.
+fn created(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, out: &Option<ID3D12Resource>) {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !tracking() {
+        return;
+    }
+    if let Some(r) = out {
+        let n = subresource_count(desc) as usize;
+        STATES.lock().unwrap_or_else(|e| e.into_inner()).insert(r.as_raw() as usize, vec![state.0; n]);
+    }
+}
+
 /// `D3D12_RESOURCE_DESC1` without its sampler feedback region.
 fn plain(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
@@ -183,7 +227,9 @@ pub(crate) unsafe fn committed(
         }
         let d = plain(desc);
         let state = initial(&d, layout, heap.Type);
-        device.CreateCommittedResource(heap, flags, &d, state, clear, out)
+        device.CreateCommittedResource(heap, flags, &d, state, clear, out)?;
+        created(&d, state, out);
+        Ok(())
     }
 }
 
@@ -207,7 +253,9 @@ pub(crate) unsafe fn placed(
         }
         let d = plain(desc);
         let state = initial(&d, layout, heap.GetDesc().Properties.Type);
-        device.CreatePlacedResource(heap, offset, &d, state, clear, out)
+        device.CreatePlacedResource(heap, offset, &d, state, clear, out)?;
+        created(&d, state, out);
+        Ok(())
     }
 }
 
@@ -235,7 +283,9 @@ pub(crate) unsafe fn reserved(
             );
         }
         let state = initial(desc, layout, D3D12_HEAP_TYPE_DEFAULT);
-        device.CreateReservedResource(desc, state, clear, out)
+        device.CreateReservedResource(desc, state, clear, out)?;
+        created(desc, state, out);
+        Ok(())
     }
 }
 
@@ -319,7 +369,71 @@ fn planes(format: DXGI_FORMAT) -> u32 {
     }
 }
 
-fn texture(t: &D3D12_TEXTURE_BARRIER, mask: i32, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+/// One legacy transition of [`moves`]: a subresource (`None`: all of them) and the state it
+/// leaves.
+#[derive(Debug, PartialEq, Eq)]
+struct Move {
+    subresource: Option<u32>,
+    before: i32,
+}
+
+/// The transitions that take `named` (`None`: every one of the `known` states' subresources)
+/// to `after`, and the known states as they are then. `before` is the state the title's
+/// layout before stands for; where that layout is UNDEFINED (`undefined`) and the states are
+/// known, each subresource leaves its own known state instead, unless a list of this kind
+/// may not name it (`mask`). A subresource already in `after` needs no transition (`uav`
+/// says whether a UAV barrier stands for it). A copy list's moves leave the texture in the
+/// common state, to which a resource a copy queue touched decays when its submission ends.
+fn moves(
+    known: Option<&mut [i32]>,
+    named: Option<&[u32]>,
+    before: i32,
+    after: i32,
+    undefined: bool,
+    mask: i32,
+    copy: bool,
+) -> (Vec<Move>, bool) {
+    let Some(known) = known else {
+        if before == after {
+            return (Vec::new(), after & UNORDERED != 0);
+        }
+        let moves = match named {
+            None => vec![Move { subresource: None, before }],
+            Some(list) => list.iter().map(|&s| Move { subresource: Some(s), before }).collect(),
+        };
+        return (moves, false);
+    };
+    let all: Vec<u32>;
+    let list = match named {
+        Some(list) => list,
+        None => {
+            all = (0..known.len() as u32).collect();
+            &all
+        }
+    };
+    let mut moves = Vec::new();
+    let mut uav = false;
+    for &s in list {
+        let Some(state) = known.get_mut(s as usize) else {
+            continue;
+        };
+        let from = if undefined && *state & !mask == 0 { *state } else { before };
+        if from == after {
+            uav |= after & UNORDERED != 0;
+        } else {
+            moves.push(Move { subresource: Some(s), before: from });
+        }
+        *state = if copy { COMMON } else { after };
+    }
+    // every subresource from one state: one transition of them all
+    if named.is_none() && moves.len() == list.len() && moves.windows(2).all(|w| w[0].before == w[1].before) {
+        let before = moves.first().map_or(before, |m| m.before);
+        moves = vec![Move { subresource: None, before }];
+    }
+    (moves, uav)
+}
+
+fn texture(t: &D3D12_TEXTURE_BARRIER, mask: i32, copy: bool, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     // the first half of a split barrier: its second half is recorded whole
     if t.SyncAfter.0 == SYNC_SPLIT {
         return;
@@ -335,21 +449,25 @@ fn texture(t: &D3D12_TEXTURE_BARRIER, mask: i32, out: &mut Vec<D3D12_RESOURCE_BA
     let desc = unsafe { resource.GetDesc() };
     let before = legal(desc.Flags, state_of(t.LayoutBefore.0)) & mask;
     let after = legal(desc.Flags, state_of(t.LayoutAfter.0)) & mask;
-    if before == after {
-        if after & UNORDERED != 0 {
-            out.push(uav(Some(&t.pResource)));
-        }
-        return;
-    }
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
     let mips = u32::from(desc.MipLevels.max(1));
-    match subresources(&t.Subresources, mips, slices, planes(desc.Format)) {
-        None => out.push(transition(&t.pResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after)),
-        Some(list) => {
-            for s in list {
-                out.push(transition(&t.pResource, s, before, after));
-            }
-        }
+    let named = subresources(&t.Subresources, mips, slices, planes(desc.Format));
+    let mut states = tracking().then(|| STATES.lock().unwrap_or_else(|e| e.into_inner()));
+    let n = subresource_count(&desc) as usize;
+    let known = states
+        .as_mut()
+        .and_then(|m| m.get_mut(&(resource.as_raw() as usize)))
+        .filter(|k| k.len() == n)
+        .map(Vec::as_mut_slice);
+    let undefined = t.LayoutBefore.0 == LAYOUT_UNDEFINED;
+    let (moves, uav_barrier) = moves(known, named.as_deref(), before, after, undefined, mask, copy);
+    drop(states);
+    if uav_barrier {
+        out.push(uav(Some(&t.pResource)));
+    }
+    for m in moves {
+        let s = m.subresource.unwrap_or(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+        out.push(transition(&t.pResource, s, m.before, after));
     }
 }
 
@@ -366,7 +484,9 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
         }
         let mut out: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
         let mut global = false;
-        let mask = allowed(list.GetType());
+        let kind = list.GetType();
+        let mask = allowed(kind);
+        let copy = kind == D3D12_COMMAND_LIST_TYPE_COPY;
         for g in groups {
             let n = g.NumBarriers as usize;
             match g.Type {
@@ -392,7 +512,7 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
                 D3D12_BARRIER_TYPE_TEXTURE => {
                     let all = std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n);
                     for t in all {
-                        texture(t, mask, &mut out);
+                        texture(t, mask, copy, &mut out);
                     }
                 }
                 _ => {}
@@ -435,6 +555,68 @@ mod tests {
         assert_eq!(subresources(&range(1, 1, 0, 2, 0, 1), 4, 2, 1), Some(vec![1, 5]));
         // the stencil plane of a depth texture of 3 mips
         assert_eq!(subresources(&range(0, 3, 0, 1, 1, 1), 3, 1, 2), Some(vec![3, 4, 5]));
+    }
+
+    #[test]
+    fn an_unknown_texture_moves_from_the_layout_before() {
+        // never seen: the title's layout before (UNDEFINED is the common state), as before
+        let (got, uav) = moves(None, None, COMMON, RENDER_TARGET, true, !0, false);
+        assert_eq!(got, vec![Move { subresource: None, before: COMMON }]);
+        assert!(!uav);
+        let (got, _) = moves_of(None, Some(&[1, 2]), SHADER_READ, UNORDERED);
+        assert_eq!(got, vec![Move { subresource: Some(1), before: SHADER_READ }, Move { subresource: Some(2), before: SHADER_READ }]);
+        // one state to the same: a UAV barrier where it has unordered access
+        assert_eq!(moves_of(None, None, UNORDERED, UNORDERED), (Vec::new(), true));
+        assert_eq!(moves_of(None, None, SHADER_READ, SHADER_READ), (Vec::new(), false));
+    }
+
+    fn moves_of(known: Option<&mut [i32]>, named: Option<&[u32]>, before: i32, after: i32) -> (Vec<Move>, bool) {
+        moves(known, named, before, after, false, !0, false)
+    }
+
+    #[test]
+    fn undefined_before_leaves_the_state_the_texture_is_in() {
+        // a target read last frame, made a target again from UNDEFINED
+        let mut known = vec![SHADER_READ; 2];
+        let (got, uav) = moves(Some(&mut known), None, COMMON, RENDER_TARGET, true, !0, false);
+        assert_eq!(got, vec![Move { subresource: None, before: SHADER_READ }]);
+        assert!(!uav);
+        assert_eq!(known, vec![RENDER_TARGET; 2]);
+        // already there: no transition
+        let (got, uav) = moves(Some(&mut known), None, COMMON, RENDER_TARGET, true, !0, false);
+        assert!(got.is_empty() && !uav);
+        // subresources in different states: one transition each, from its own
+        let mut known = vec![UNORDERED, SHADER_READ, RENDER_TARGET];
+        let (got, uav) = moves(Some(&mut known), None, COMMON, UNORDERED, true, !0, false);
+        assert_eq!(
+            got,
+            vec![Move { subresource: Some(1), before: SHADER_READ }, Move { subresource: Some(2), before: RENDER_TARGET }]
+        );
+        assert!(uav, "the one in unordered access already gets a UAV barrier");
+        assert_eq!(known, vec![UNORDERED; 3]);
+    }
+
+    #[test]
+    fn a_named_layout_before_is_kept_and_the_states_follow() {
+        // the title names its layout before: that state is the transition's, as before
+        let mut known = vec![COMMON; 4];
+        let (got, _) = moves(Some(&mut known), Some(&[2]), SHADER_READ, COPY_DEST, false, !0, false);
+        assert_eq!(got, vec![Move { subresource: Some(2), before: SHADER_READ }]);
+        assert_eq!(known, vec![COMMON, COMMON, COPY_DEST, COMMON]);
+        // a later UNDEFINED of that subresource starts at copy dest
+        let (got, _) = moves(Some(&mut known), Some(&[2]), COMMON, SHADER_READ, true, !0, false);
+        assert_eq!(got, vec![Move { subresource: Some(2), before: COPY_DEST }]);
+    }
+
+    #[test]
+    fn a_copy_list_leaves_the_common_state_and_names_only_its_own() {
+        let copy = allowed(D3D12_COMMAND_LIST_TYPE_COPY);
+        // known in a pixel-shader state, which a copy list may not name: the layout's instead
+        let mut known = vec![SHADER_READ];
+        let (got, _) = moves(Some(&mut known), None, COMMON & copy, COPY_DEST, true, copy, true);
+        assert_eq!(got, vec![Move { subresource: None, before: COMMON }]);
+        // its submission ends with the texture decayed to the common state
+        assert_eq!(known, vec![COMMON]);
     }
 
     #[test]

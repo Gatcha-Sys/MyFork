@@ -16,6 +16,14 @@
 - **Fixed before release:** The DXIL validator refused the emulated programs because they declared the raw-buffer flag, which it counts only for declared buffers (the scratch buffer is reached through the heap).
 - **Known limits:** Groups of an indirect dispatch past its rounds are not drawn (the log says the capacity once). Each part or round still costs a barrier between its compute work and its draw. A pixel program that reads `SV_PrimitiveID` gets the rasterizer's number, not the mesh program's. Untested on Vega hardware.
 
+### Programs of 32-lane forms no longer run in Vega's 64-lane waves
+- **Why the GPU hung:** On an AMD card whose widest waves are 64 lanes, a program that does not translate for 64 lanes is translated again with the forms for 32 lanes, as on NVIDIA, on the grounds that RDNA runs waves of 32 too. GCN (Vega, Polaris) runs every pixel and vertex program in waves of 64, where those forms' lane masks of 32 bits leave the upper half of the wave out: a loop over the lanes of a mask never ends, and the GPU hangs (`0x887A0006`, no page fault). In the log sent from a Vega 64 the device went 2 s after the first draw of a newly made pipeline, in two runs out of two.
+- **Now:** On a host whose waves are all 64 lanes, only a compute program is taken with those forms (it declares its wave size, or runs two console waves to a host wave). A pixel, vertex or mesh program is refused and its draws are left out; the log names each one (`shader: left out on this GPU, it translates only for waves of 32 lanes`). RDNA and NVIDIA are unchanged.
+
+### Legacy barriers start from the state a texture is in
+- **Why:** A legacy transition names the state it leaves, and an enhanced barrier from `UNDEFINED` names none. It was taken as the common state, which a texture rarely is in: the driver then handled the wrong compression state.
+- **Now:** The state each texture was made in and moved to by every barrier recorded since is kept, subresource by subresource, and a barrier from `UNDEFINED` leaves that state (one already in the state it goes to needs no transition). A copy list's moves leave the common state, to which a texture touched on a copy queue decays. `LARP_LEGACY_TRACK=0` takes the common state as before.
+
 ### Runtimes in a new folder
 - **Why:** The release zip does not carry the Direct3D 12 Agility SDK runtime (`D3D12\D3D12Core.dll`, 1.620.2) that `vodka.exe` names to the D3D12 loader. In a new folder the device is refused with `0x887E0003` until the launcher (System, Runtimes) or `scripts\get-runtimes.ps1 -Components D3D12` installs it.
 - **Log:** Before that error the log now says whether `D3D12Core.dll` is beside the program and how to install it.
@@ -24,7 +32,7 @@
 
 ### `vodka.env` for launchers that pass no environment variables
 - **Why:** Some launchers (AmericasLauncher) start `vodka.exe` without the user's environment variables, so no `LARP_*` switch could be used with them.
-- **The file:** `vodka.env` beside `vodka.exe`, one `NAME=value` per line (`#` starts a comment). Only names that start with `LARP_` are read, and a variable that the process already has wins over the file. The log line `vodka.env: settings read` says what was applied. See `docs/vodka-env.md` for the switches that help with a GPU hang.
+- **The file:** `vodka.env` beside `vodka.exe` (or `vodka.env.txt`, as Notepad saves it), one `NAME=value` per line (`#` starts a comment). Only names that start with `LARP_` are read, and a variable that the process already has wins over the file. The log line `vodka.env: settings read` says what was applied. See `docs/vodka-env.md` for the switches that help with a GPU hang.
 
 ### Legacy barriers on the compute queue
 - **Why:** The queue-specific compute layouts 25 and 27 stood for states that include `PIXEL_SHADER_RESOURCE`, which a compute list may not move a texture to. A texture barrier on a compute or copy list is now kept to the states that list type has (compute: unordered access, non-pixel shader resource, copy; copy: copy only).

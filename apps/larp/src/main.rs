@@ -268,8 +268,9 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
-    if let Some(report) = &env_file {
-        report.log();
+    match &env_file {
+        Some(report) => report.log(),
+        None => larp_core::envfile::log_missing(),
     }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.

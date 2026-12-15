@@ -145,14 +145,24 @@ pub unsafe fn load(path: &Path) -> Option<Report> {
     })
 }
 
-/// [`load`] for [`FILE_NAME`] in the directory of the running executable.
+/// [`load`] for [`FILE_NAME`] in the directory of the running executable, or for
+/// `vodka.env.txt` there when there is no `vodka.env`: Notepad saves a new file with `.txt`
+/// added, and Explorer hides the extension.
 ///
 /// # Safety
 /// As [`load`].
 pub unsafe fn load_beside_exe() -> Option<Report> {
     let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
     // SAFETY: as the caller promises.
-    unsafe { load(&exe.parent()?.join(FILE_NAME)) }
+    unsafe { load(&dir.join(FILE_NAME)).or_else(|| load(&dir.join(format!("{FILE_NAME}.txt")))) }
+}
+
+/// Says in the log where `vodka.env` was looked for, when there was none.
+pub fn log_missing() {
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned)) {
+        tracing::info!(file = %dir.join(FILE_NAME).display(), "vodka.env: none beside the program");
+    }
 }
 
 #[cfg(test)]

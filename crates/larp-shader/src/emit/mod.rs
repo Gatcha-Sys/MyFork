@@ -623,6 +623,12 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// What [`translate`] refuses a program for on a host whose waves are all 64 lanes (AMD GCN:
+/// Vega, Polaris) when it translates only with the forms for 32 lanes and is no compute
+/// program.
+pub const LEFT_OUT_ON_WAVE64_ONLY: &str =
+    "a program that translates only for waves of 32 lanes, on a host whose waves are all 64 lanes";
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -632,7 +638,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // the ones tested on NVIDIA. Every program that translates stays as it was.
     if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {
         if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
-            return Ok(shader);
+            // A host whose waves are all 64 lanes (AMD GCN) runs a pixel, vertex or mesh
+            // program of those forms in waves of 64, where its lane masks of 32 bits leave the
+            // upper half of each wave out: a loop over a mask's lanes never ends there, and
+            // the GPU hangs. Only a compute program declares its wave size, or runs two
+            // console waves to each host wave (`split_waves`), so only it is taken there; the
+            // others are refused, their draws left out.
+            if shader.stage == HwStage::Cs || !host_wave64_only() {
+                return Ok(shader);
+            }
+            return Err(ShaderError::Unsupported { offset: 0, what: LEFT_OUT_ON_WAVE64_ONLY });
         }
     }
     first

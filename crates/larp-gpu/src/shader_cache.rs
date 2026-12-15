@@ -344,10 +344,31 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// `error`, said in the log with the program's hash where the translator left the program out
+/// on a GPU whose waves are all 64 lanes ([`larp_shader::emit::LEFT_OUT_ON_WAVE64_ONLY`]): its
+/// draws are left out, and a hang or a missing part of the picture can be matched to it.
+fn left_out(container: &[u8], error: String) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if error.contains(larp_shader::emit::LEFT_OUT_ON_WAVE64_ONLY) {
+        let n = COUNT.fetch_add(1, Relaxed) + 1;
+        if n <= 64 || n.is_power_of_two() {
+            let hash = blake3::hash(container).to_hex();
+            tracing::info!(
+                hash = &hash[..16],
+                programs = n,
+                "shader: left out on this GPU, it translates only for waves of 32 lanes and the GPU runs \
+                 waves of 64 (AMD GCN); its draws are left out"
+            );
+        }
+    }
+    error
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| left_out(c, e.to_string()));
     translation(container, Variant::Base, translate)
 }
 
@@ -357,7 +378,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
+            .map_err(|e| left_out(c, e.to_string()))
     };
     translation(container, Variant::BaseUnpromoted, translate)
 }
@@ -366,7 +387,7 @@ pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, Str
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| left_out(c, e.to_string()));
     translation(container, Variant::Quad, translate)
 }
 
@@ -376,7 +397,7 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
 pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
-            .map_err(|e| e.to_string())
+            .map_err(|e| left_out(c, e.to_string()))
     };
     translation(container, Variant::QuadUnpromoted, translate)
 }

@@ -13,6 +13,8 @@ LARP_ASYNC_COMPUTE=0
 - One `NAME=value` per line. Blank lines and lines starting with `#` or `;` are skipped. A leading `set `
   is accepted. A value may be in matching `"` or `'`.
 - Only names that start with `LARP_` are read; anything else is listed in the log as not taken.
+- Notepad saves a new file as `vodka.env.txt` and Explorer hides the `.txt`: that name is read too when there is no
+  `vodka.env`. Without either, the log says `vodka.env: none beside the program` with the folder it looked in.
 - A variable that the process already has wins over the file.
 - The log (`%LOCALAPPDATA%\larp\vodka-last-run.log`) has a line `vodka.env: settings read` with what was
   applied. Change the file and start the game again; nothing else is needed.
@@ -30,6 +32,7 @@ Try one change at a time and keep the log of each run.
 | `LARP_BARYCENTRICS=0` or `1` | Forces the barycentric fallback off or on. |
 | `LARP_SKIP_PIPELINES=<16-digit hash>,...` | Leaves out the pipelines with these shader hashes (the hashes are in the crash line). |
 | `LARP_LEGACY_BARRIERS=1` | Legacy barriers on any GPU (they are already used where the driver has no enhanced barriers). |
+| `LARP_LEGACY_TRACK=0` | A legacy barrier from `UNDEFINED` leaves the common state, as in earlier builds, instead of the state the texture was last moved to. |
 | `LARP_MESH_EMULATION=0` | Turns the mesh shader emulation off: mesh pipelines are refused (world geometry missing) instead of run as compute plus a draw. Tells whether a hang is in the emulation. |
 
 ## Switches for the mesh shader emulation (Vega and other GPUs without mesh shaders)
