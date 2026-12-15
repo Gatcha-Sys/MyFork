@@ -570,6 +570,12 @@ pub(crate) fn tag(
         return Some([input.depth, input.vectors]);
     }
     r.tagged = true;
+    // Said once: generation starts with the first frame that has the upscaler's inputs, for a crash report's
+    // timeline.
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    if !FIRST.swap(true, Relaxed) {
+        tracing::info!(frame = id, "XeSS frame generation: first frame with the upscaler's inputs; generating from here");
+    }
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
 }

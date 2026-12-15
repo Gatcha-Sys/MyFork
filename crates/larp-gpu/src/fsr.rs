@@ -431,6 +431,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
+        // Said once: the first frame the title upscales is its first 3D
+        // frame, for a crash report's timeline.
+        static FIRST: AtomicBool = AtomicBool::new(false);
+        if !FIRST.swap(true, Relaxed) {
+            tracing::info!(
+                render = format_args!("{}x{}", title.render[0], title.render[1]),
+                upscale = format_args!("{}x{}", title.upscale[0], title.upscale[1]),
+                "FSR: the title's first upscale recorded"
+            );
+        }
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.

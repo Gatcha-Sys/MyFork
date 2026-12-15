@@ -2478,6 +2478,11 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
+        // Named for a GPU crash's report and capture tools; the report
+        // also tells them apart by pointer ([`queue_name`]).
+        crate::host::name(&queue, || "VODKA graphics queue".into());
+        crate::host::name(&compute, || "VODKA compute queue".into());
+        crate::host::name(&copy_queue, || "VODKA copy queue".into());
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -12278,6 +12283,30 @@ impl Host {
     /// line saying it was off and how to turn it on: the runtime's
     /// "unsupported" (0x887A0004) for the breadcrumbs then means only that
     /// none were recorded.
+    /// The queue a breadcrumb node's list ran on, for a crash report: ours
+    /// by pointer, else by the name its maker gave it (a runtime's own
+    /// queue, such as XeSS frame generation's present queue on cards not
+    /// Intel's), else said to be another's.
+    fn queue_name(&self, node: &D3D12_AUTO_BREADCRUMB_NODE) -> String {
+        let raw = node.pCommandQueue.as_ref().map(|q| q.as_raw());
+        if raw.is_none() {
+            return "no queue named".to_owned();
+        }
+        if raw == Some(self.queues[crate::queues::GRAPHICS].as_raw()) {
+            return "graphics queue".to_owned();
+        }
+        if raw == Some(self.queues[crate::queues::COMPUTE].as_raw()) {
+            return "compute queue".to_owned();
+        }
+        if raw == Some(self.copy_queue.as_raw()) {
+            return "copy queue".to_owned();
+        }
+        match debug_name(node.pCommandQueueDebugNameW, node.pCommandQueueDebugNameA) {
+            Some(name) => format!("a queue not ours, \"{name}\""),
+            None => "a queue not ours".to_owned(),
+        }
+    }
+
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
@@ -12345,8 +12374,14 @@ impl Host {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
                 let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
-                let list = index.map_or_else(|| "another list".to_owned(), |i| format!("list {i}"));
-                progress.push(format!("{list} {done}/{}", p.BreadcrumbCount));
+                let list = index.map_or_else(
+                    || match debug_name(p.pCommandListDebugNameW, p.pCommandListDebugNameA) {
+                        Some(name) => format!("another list \"{name}\""),
+                        None => "another list".to_owned(),
+                    },
+                    |i| format!("list {i}"),
+                );
+                progress.push(format!("{list} {done}/{} ({})", p.BreadcrumbCount, self.queue_name(p)));
                 stopped += usize::from(done < p.BreadcrumbCount);
                 node = p.pNext;
             }
@@ -12369,9 +12404,10 @@ impl Host {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
                     text.push_str(&format!(
-                        "; a list stopped at command {done} of {} ({})",
+                        "; a list stopped at command {done} of {} ({}) on {}",
                         p.BreadcrumbCount,
-                        op_text(history[done as usize])
+                        op_text(history[done as usize]),
+                        self.queue_name(p)
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
@@ -17541,6 +17577,25 @@ const DRED_OFF: &str = "; no GPU diagnostics requested. Enable GPU crash details
 
 /// A breadcrumb command for a device-removed report: its number in the
 /// runtime's enumeration and the list method that records it.
+/// A breadcrumb node's debug name (of a list or a queue): the wide one,
+/// else the narrow one; none when neither was set or it is empty. Capped
+/// at 64 characters for the report's line.
+fn debug_name(wide: PCWSTR, narrow: *const u8) -> Option<String> {
+    // SAFETY: the runtime's nul-terminated strings, valid while the
+    // device-removed data is read; null where no name was set.
+    let text = unsafe {
+        if !wide.is_null() {
+            wide.to_string().ok()
+        } else if !narrow.is_null() {
+            Some(std::ffi::CStr::from_ptr(narrow.cast()).to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    }?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(64).collect())
+}
+
 fn op_text(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
     let name = match op {
         D3D12_AUTO_BREADCRUMB_OP_SETMARKER => "SetMarker",
