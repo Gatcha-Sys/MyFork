@@ -2308,7 +2308,6 @@ fn host_texture(
         }
         return Some((texture, Box::default()));
     };
-    let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
         crate::formatviews::add(crate::formatviews::N::NoCap, 1);
@@ -2356,7 +2355,8 @@ fn host_texture(
                     // SAFETY: as the committed creation below, in a live heap at
                     // an offset of its layout's.
                     unsafe {
-                        device.CreatePlacedResource2(
+                        crate::legacy::placed(
+                            &host.device,
                             pool_heap,
                             *offset,
                             &desc1,
@@ -2374,11 +2374,11 @@ fn host_texture(
                     // in 64 KiB tiles; its tiles are mapped before any list
                     // that uses it runs (`crate::poolheap::map`).
                     unsafe {
-                        device.CreateReservedResource2(
+                        crate::legacy::reserved(
+                            &host.device,
                             &reserved,
                             D3D12_BARRIER_LAYOUT(state as i32),
                             clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                            None::<&ID3D12ProtectedResourceSession>,
                             (!formats.is_empty()).then_some(formats.as_slice()),
                             &mut texture,
                         )
@@ -2414,13 +2414,13 @@ fn host_texture(
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
         let made = unsafe {
-            device.CreateCommittedResource3(
+            crate::legacy::committed(
+                &host.device,
                 &heap,
                 heap_flags.get(),
                 &desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                None::<&ID3D12ProtectedResourceSession>,
                 (!formats.is_empty()).then_some(formats.as_slice()),
                 &mut texture,
             )

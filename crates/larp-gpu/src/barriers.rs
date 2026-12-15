@@ -1418,7 +1418,7 @@ fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     };
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { crate::legacy::barrier(&list.list7, &[group]) };
 }
 
 fn card_copy_barriers_before(
@@ -1804,7 +1804,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    unsafe { crate::legacy::barrier(list7, &groups[..count]) };
 }
 
 /// Finalized barriers from one or more consecutive title calls.

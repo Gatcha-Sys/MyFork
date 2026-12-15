@@ -2481,6 +2481,29 @@ fn enhanced_barriers(device: &ID3D12Device) -> Result<(), DeviceFailure> {
     let query = unsafe {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
+    let supported = query.as_ref().is_ok_and(|_| options.EnhancedBarriersSupported.as_bool());
+    match crate::legacy::asked() {
+        // `LARP_LEGACY_BARRIERS=1`: legacy barriers on any host
+        Some(true) => {
+            crate::legacy::set(true);
+            tracing::warn!(supported, "host device: legacy barriers asked for (LARP_LEGACY_BARRIERS=1)");
+            return closed_list7(device);
+        }
+        // a host without enhanced barriers (AMD GCN: Vega, Polaris): legacy barriers
+        None if !supported => {
+            if let Err(error) = &query {
+                tracing::warn!(%error, "host device: enhanced barriers query failed");
+            }
+            crate::legacy::set(true);
+            tracing::warn!(
+                "host device: no D3D12 enhanced barriers; the title's barriers and the layer's are recorded as \
+                 legacy resource barriers (LARP_LEGACY_BARRIERS=0 refuses such a device). Experimental: textures \
+                 can show wrong contents"
+            );
+            return closed_list7(device);
+        }
+        _ => crate::legacy::set(false),
+    }
     check_barrier_support(query.map(|_| options.EnhancedBarriersSupported.as_bool()))?;
     device.cast::<ID3D12Device10>().map_err(|e| {
         windows::core::Error::new(
@@ -2500,6 +2523,21 @@ fn enhanced_barriers(device: &ID3D12Device) -> Result<(), DeviceFailure> {
             )
         })?;
     Ok(())
+}
+
+/// The host's lists as `ID3D12GraphicsCommandList7`, which the layer holds every list as
+/// (`HostList::list7`), also where the barriers it records go out as legacy ones.
+fn closed_list7(device: &ID3D12Device) -> Result<(), DeviceFailure> {
+    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
+        .cast::<ID3D12GraphicsCommandList7>()
+        .map(drop)
+        .map_err(|e| {
+            windows::core::Error::new(
+                e.code(),
+                "the host device's command lists are no ID3D12GraphicsCommandList7, which the layer requires",
+            )
+            .into()
+        })
 }
 
 fn check_barrier_support(query: windows::core::Result<bool>) -> Result<(), DeviceFailure> {
@@ -7937,7 +7975,8 @@ impl Host {
                     )
                     .is_ok()
             };
-            let relaxed = ok && options.RelaxedFormatCastingSupported.as_bool();
+            // (relaxed format casting needs enhanced barriers: none on a legacy host, `crate::legacy`)
+            let relaxed = ok && options.RelaxedFormatCastingSupported.as_bool() && !crate::legacy::on();
             let device = self.device.cast::<ID3D12Device10>().ok();
             let device10 = device.is_some();
             (device.filter(|_| relaxed), relaxed, device10)
@@ -9276,7 +9315,7 @@ impl Host {
                             NumBarriers: 1,
                             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
                         };
-                        list7.Barrier(&[group]);
+                        crate::legacy::barrier(&list7, &[group]);
                     }
                 }
                 crate::cardzones::layer_close(&list);
@@ -17160,7 +17199,6 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
-        let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -17176,18 +17214,18 @@ impl Host {
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                crate::legacy::placed(&self.device, heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
+                crate::legacy::committed(
+                    &self.device,
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
                     None,
                     None,
                     &mut buffer,
@@ -17211,16 +17249,15 @@ impl Host {
     /// [`Host::owned_title_buffer`]'s buffer reserved, its memory the tiles
     /// its caller maps (`crate::poolheap::map`) (larpcity/larp#5693).
     pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
-        let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = crate::poolheap::buffer_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain reserved buffer; the out pointer is ours.
         let made = unsafe {
-            device.CreateReservedResource2(
+            crate::legacy::reserved(
+                &self.device,
                 &desc,
                 D3D12_BARRIER_LAYOUT_UNDEFINED,
                 None,
-                None::<&ID3D12ProtectedResourceSession>,
                 None,
                 &mut buffer,
             )

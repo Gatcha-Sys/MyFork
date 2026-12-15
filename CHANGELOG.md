@@ -4,6 +4,12 @@
 
 **The shader cache rebuilds once.** The translator changed, so every GPU translates its shaders again on first start.
 
+### Legacy barriers where the driver has no enhanced barriers
+- **Why Vega was refused:** AMD's Windows driver for Vega does not report D3D12 enhanced barriers (`EnhancedBarriersSupported`), which the layer required. Vega 64 stopped with `VODKA requires Direct3D 12 enhanced barriers (0x887A0004)`.
+- **Legacy path:** On such a device the layer now starts, and records every barrier group as legacy `ResourceBarrier`s (`crates/larp-gpu/src/legacy.rs`). A texture barrier becomes a transition between the states its two layouts stand for, subresource by subresource. Global and buffer barriers become UAV barriers. Textures and buffers that were created in a layout are created in the matching state with the legacy calls. Relaxed format casting is off on this path.
+- **`LARP_LEGACY_BARRIERS`:** Set `1` to use the legacy path on any GPU, so RDNA and NVIDIA owners can compare. Set `0` to refuse a device without enhanced barriers, as before.
+- **Known limits:** The path is experimental. An `UNDEFINED` layout is taken as the common state, which can leave some textures with wrong contents until the title writes them again.
+
 ### Console waves of 32 lanes on 64-lane-only GPUs
 - **Why Vega did not start:** Vega (like every GCN GPU) runs only 64-lane waves (`WaveLaneCountMin = 64`). Console compute programs that exchange data between lanes were translated with `[WaveSize(32)]`, and the driver refuses those pipelines on Vega.
 - **Split waves:** On a host whose narrowest wave is 64 lanes, such a program now declares `WaveSize(64)`, and each host wave runs two console waves: lanes 0-31 and lanes 32-63. Every wave operation the translator emits works on the lane's own half. This covers ballots, lane reads, first-lane reads, any/all votes, reductions, prefix sums and bit counts (`crates/larp-shader/src/emit/split_waves.rs`). The optimizer's wave-uniformity analysis sees only host-wave operations, so it never treats a value that is uniform in one half as uniform across the whole wave.
