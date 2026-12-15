@@ -8,6 +8,12 @@
 - **Default console:** `vodka.exe run` without `--console` now starts as Xbox Series S, which needs less card memory and RAM. Before, it started as Series X. The VODKA launcher already passed Series S by default; this covers other launchers that call `vodka.exe` directly. `--console series-x` or `LARP_CONSOLE=series-x` brings Series X back.
 - **Logs and crash data:** Every run writes its log to `%LOCALAPPDATA%\larp\vodka-last-run.log` unless `LARP_LOG_FILE` names another file or is set empty. DRED crash data is recorded by default; `LARP_D3D12_DRED=0` turns it off.
 
+### Mesh shaders emulated on GPUs without them
+- **Why geometry was missing on Vega:** Vega (like every GCN GPU) has no D3D12 mesh shaders, so every mesh pipeline the title made was refused and what it draws (much of the world, peds, foliage) was missing.
+- **Emulation:** On a host whose `D3D12_OPTIONS7.MeshShaderTier` is none, each mesh program is translated as a compute program of the same thread group. Where it would set its counts, emit a primitive or store a vertex or primitive output, it stores the values in one scratch buffer at a fixed view-heap slot (`crates/larp-shader/src/emit/meshemu.rs`). A title mesh pipeline becomes that compute pipeline (bound with the title's graphics roots) and a graphics pipeline of a generated vertex program and the title's pixel program. A mesh dispatch runs in parts that fit the buffer: the compute part, a UAV barrier, and a draw of three vertices for each primitive a group may have, one instance per group (`crates/larp-gpu/src/meshemu.rs`). Replaced mesh programs use their translation instead.
+- **Switches:** `LARP_MESH_EMULATION=0` turns it off (mesh pipelines are refused as before). `LARP_MESH_SCRATCH_MB` sizes the scratch buffer (default 64, 8 to 512). The shader cache keys on it.
+- **Known limits:** Indirect mesh dispatches (group counts in GPU memory) are still dropped on emulated pipelines. Each part costs two barriers, which serialise the GPU around every mesh draw. A pixel program that reads `SV_PrimitiveID` gets the rasterizer's number, not the mesh program's. Untested on Vega hardware.
+
 ### `vodka.env` for launchers that pass no environment variables
 - **Why:** Some launchers (AmericasLauncher) start `vodka.exe` without the user's environment variables, so no `LARP_*` switch could be used with them.
 - **The file:** `vodka.env` beside `vodka.exe`, one `NAME=value` per line (`#` starts a comment). Only names that start with `LARP_` are read, and a variable that the process already has wins over the file. The log line `vodka.env: settings read` says what was applied. See `docs/vodka-env.md` for the switches that help with a GPU hang.
@@ -35,7 +41,7 @@
 - **Replacement shaders:** On such a GPU, the hand-written replacements that declare `[WaveSize(32)]` are skipped and the translation is used instead. A program that only has a replacement (an `.interface` file) is not drawn there.
 - **Offline translation:** `larp translate` honours `LARP_HOST_MIN_WAVE=64` together with `LARP_HOST_MAX_WAVE=64`, and its `host` line prints `wave64_only`.
 - **Tests:** A model of a 64-lane wave checks every split operation against two separate 32-lane waves under 47 lane masks (`emit/bitcode/split_tests.rs`). The translation tests check that a wave32 lane read declares `WaveSize(32)` on RDNA and `WaveSize(64)` on GCN (`emit/gcn_tests.rs`).
-- **Known limits:** This is untested on Vega hardware. Vega has no mesh shaders, so objects drawn through the mesh path may be missing. Vega has no DXR, so leave ray tracing off. Split waves run each reduction and prefix twice, which costs some GPU time in the programs that use them.
+- **Known limits:** This is untested on Vega hardware. Vega has no mesh shaders; see the mesh emulation above. Vega has no DXR, so leave ray tracing off. Split waves run each reduction and prefix twice, which costs some GPU time in the programs that use them.
 
 ## 0.7.5 - 1-click Reflex 2 Frame Warp runtime installer
 

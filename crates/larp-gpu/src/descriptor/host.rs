@@ -801,7 +801,15 @@ impl HostHeap {
         // and never touches `HostHeap::kept`.
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let fixed = if !sampler && crate::meshemu::on() {
+            // Through the mesh emulation's scratch buffer
+            // (`larp_shader::emit::mesh_scratch_slot`, the fourth).
+            4
+        } else if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() {
+            2
+        } else {
+            1
+        };
         let h = HostHeap {
             heap,
             cpu,
@@ -862,6 +870,9 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+        }
+        if !sampler {
+            crate::meshemu::show(&h, dynamic_base);
         }
         Some(h)
     }

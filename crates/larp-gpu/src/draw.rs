@@ -7467,6 +7467,20 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // A host without mesh shaders: the compute half, then the draw
+        // (`crate::meshemu`).
+        if let Some(p) = Self::direct_pipeline(self.pipeline as This, true)
+            && let Some(emulated) = p.emulated.as_deref()
+        {
+            let ran = self.dispatch_mesh_emulated(list, p, emulated, x);
+            self.queried(list, ran);
+            if !ran {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, true).is_some();
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -7497,6 +7511,93 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A mesh dispatch of `x` groups on a host without mesh shaders
+    /// (`crate::meshemu`), in parts the scratch buffer holds: the mesh
+    /// program as a compute program with the title's graphics roots, a
+    /// barrier, and a draw of `p`, three vertices for each primitive a group
+    /// may have, one instance a group. False if a part could not be bound.
+    fn dispatch_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emulated: &crate::meshemu::Emulated,
+        x: u32,
+    ) -> bool {
+        let Some(scratch) = crate::meshemu::scratch() else {
+            once!("mesh emulation: dropped, no scratch buffer");
+            return false;
+        };
+        let per = crate::meshemu::groups_per_part(&emulated.layout);
+        if per == 0 || x == 0 {
+            return x == 0;
+        }
+        let barrier = [crate::host::uav_barrier_for(scratch)];
+        let vertices = emulated.layout.vertices_per_group();
+        let mut base = 0;
+        while base < x {
+            let n = (x - base).min(per);
+            // The compute half reads the roots the title set for its graphics
+            // stages: bound with them in the compute place.
+            self.swap_bind_points();
+            let bound = self.bind(list, &emulated.cs, true);
+            self.swap_bind_points();
+            if !bound {
+                return false;
+            }
+            list.note_gpu_work();
+            list.bump_indirect_epoch();
+            // SAFETY: an open list with the compute half bound; the scratch
+            // buffer lives for the run.
+            unsafe {
+                // The last part's draws read the scratch buffer: done first.
+                list.list.ResourceBarrier(&barrier);
+                match emulated.cs.group_base {
+                    Some((param, dword)) if base != 0 => {
+                        list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        list.list.Dispatch(n, 1, 1);
+                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                        self.sent.forget(true, param);
+                    }
+                    _ => list.list.Dispatch(n, 1, 1),
+                }
+                list.list.ResourceBarrier(&barrier);
+            }
+            inc_dispatched();
+            if !self.prepare_with(
+                list,
+                p,
+                false,
+                #[cfg(feature = "diagnostics")]
+                PrepPath::Direct,
+            ) {
+                return false;
+            }
+            let topology = self.host_topology;
+            // SAFETY: an open list with the graphics half bound.
+            unsafe {
+                if topology != Some(4) {
+                    list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                }
+                list.list.DrawInstanced(vertices, n, 0, 0);
+            }
+            // The title's own topology back for its next draws.
+            self.host_topology = Some(4);
+            if self.topology_set {
+                self.apply_topology(list);
+            }
+            inc_drawn();
+            base += n;
+        }
+        true
+    }
+
+    /// Exchanges what the title set for its graphics and its compute stages
+    /// (roots and tables), for a bind of one as the other.
+    fn swap_bind_points(&mut self) {
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -10678,6 +10779,13 @@ impl State {
                     || rect_mode != crate::pipeline::host::RectMode::None)
                     && !p.compute
                     && !p.mesh
+            }
+            // shortcut: an emulated mesh pipeline's indirect dispatches
+            // (`crate::meshemu`) are dropped; their group counts lie in GPU
+            // memory, where the parts the scratch buffer holds are not known.
+            MESH if p.emulated.is_some() => {
+                once!("mesh emulation: an indirect mesh dispatch dropped");
+                false
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,

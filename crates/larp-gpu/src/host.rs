@@ -2389,6 +2389,11 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 _ => bary,
             };
             larp_shader::emit::set_host_barycentrics(bary);
+            // Mesh shaders (`D3D12_OPTIONS7.MeshShaderTier`): without (AMD GCN), mesh programs
+            // are lowered as compute programs whose outputs the host draws (`crate::meshemu`),
+            // unless `LARP_MESH_EMULATION=0` (then their pipelines are refused).
+            let mesh = mesh_shader_support(&device).unwrap_or(false);
+            larp_shader::emit::set_host_mesh_shaders(mesh || !crate::meshemu::switch());
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
             let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32);
             tracing::info!(

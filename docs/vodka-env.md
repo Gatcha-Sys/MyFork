@@ -30,3 +30,13 @@ Try one change at a time and keep the log of each run.
 | `LARP_BARYCENTRICS=0` or `1` | Forces the barycentric fallback off or on. |
 | `LARP_SKIP_PIPELINES=<16-digit hash>,...` | Leaves out the pipelines with these shader hashes (the hashes are in the crash line). |
 | `LARP_LEGACY_BARRIERS=1` | Legacy barriers on any GPU (they are already used where the driver has no enhanced barriers). |
+| `LARP_MESH_EMULATION=0` | Turns the mesh shader emulation off: mesh pipelines are refused (world geometry missing) instead of run as compute plus a draw. Tells whether a hang is in the emulation. |
+
+## Switches for the mesh shader emulation (Vega and other GPUs without mesh shaders)
+
+| Line | What it does |
+|---|---|
+| `LARP_MESH_EMULATION=0` | Off: mesh pipelines are refused, as before this build. |
+| `LARP_MESH_SCRATCH_MB=128` | The scratch buffer the mesh programs write to, in MiB (default 64, 8 to 512). Larger means fewer parts and barriers per big mesh dispatch, at the cost of card memory. |
+
+The log says `mesh emulation: mesh programs run as compute programs` once when it starts.

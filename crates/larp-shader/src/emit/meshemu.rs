@@ -168,7 +168,7 @@ fn plan(
         out.push((el, source));
     };
     for (n, v) in vertices.iter().enumerate() {
-        if matches!(v.kind, 3 | 4 | 5 | 6 | 7) {
+        if matches!(v.kind, 3..=7) {
             extra(v, Source::Vertex(n as u32), &mut out);
         }
     }
@@ -421,8 +421,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_mesh_program_lowers_as_a_compute_program_without_host_mesh_shaders() {
+    /// [`mesh_program`] translated with and without host mesh shaders.
+    fn translations() -> (super::super::HostShader, super::super::HostShader) {
         use crate::{io, ir, resource, structure};
         let (native, outputs) = mesh_program();
         let osg1 = super::super::container::signature(&outputs, false);
@@ -442,8 +442,21 @@ mod tests {
                 super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit")
             })
         };
-        let native_ms = emit(true);
-        let emulated = emit(false);
+        (emit(true), emit(false))
+    }
+
+    /// The vertex program [`mesh_program`]'s pipeline gets for a pixel
+    /// program that reads all it writes.
+    fn vertex_program() -> Vec<u8> {
+        let (native, outputs) = mesh_program();
+        let crate::native::StageIo::Ms(ms) = &native.io else { unreachable!() };
+        let layout = mesh_layout(outputs.len(), 0, ms);
+        build(layout, &plan(&outputs, &[], &outputs).expect("planned"))
+    }
+
+    #[test]
+    fn a_mesh_program_lowers_as_a_compute_program_without_host_mesh_shaders() {
+        let (native_ms, emulated) = translations();
         let kind = |dxil: &[u8]| {
             let c = Container::parse(dxil).expect("a container");
             let code = c.part(FourCC::DXIL).expect("code").data;
@@ -455,17 +468,27 @@ mod tests {
         assert!(parsed.part(FourCC::PSG1).is_none());
         let outputs = super::super::signature(parsed.part(FourCC::OSG1).expect("outputs").data).expect("signature");
         assert!(outputs.is_empty());
-        // The group base the host sets between the parts of a dispatch is
-        // read only where the program reads its group; this one does not.
         validate(&emulated.dxil);
-        // The vertex program for it, with a pixel program reading both.
-        let layout = mesh_layout(2, 0, match &native.io {
-            crate::native::StageIo::Ms(ms) => ms,
-            _ => unreachable!(),
-        });
-        let out = plan(&mesh_program().1, &[], &mesh_program().1).expect("planned");
-        let vs = build(layout, &out);
-        validate(&vs);
+        validate(&vertex_program());
+    }
+
+    /// The compute half and the vertex program with a pixel stage, made on
+    /// the host device (WARP with `LARP_WARP=1`; none: nothing to check).
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_emulated_pipelines_are_made_on_a_host() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_PIXEL;
+        let host = match super::super::host::Host::new() {
+            Ok(host) => host,
+            Err(e) if std::env::var_os("LARP_WARP").is_some() => panic!("LARP_WARP: {e}"),
+            Err(_) => return,
+        };
+        let (_, emulated) = translations();
+        host.compute_pipeline(&emulated).expect("the compute half");
+        let vs = vertex_program();
+        let ps = super::super::quad_mask_ps(&vs).expect("a pixel stage");
+        let root = host.root_signature_for(&[(&ps, D3D12_SHADER_VISIBILITY_PIXEL)]).expect("a root signature");
+        host.pipeline_with(&root, &vs, &ps.dxil).expect("the graphics half");
     }
 
     #[test]

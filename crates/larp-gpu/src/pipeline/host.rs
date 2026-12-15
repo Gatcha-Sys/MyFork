@@ -906,6 +906,9 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// A title mesh pipeline on a host without mesh shaders (`crate::meshemu`):
+    /// this one draws what its compute half stored.
+    pub(crate) emulated: Option<Box<crate::meshemu::Emulated>>,
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
@@ -966,6 +969,10 @@ impl HostPipeline {
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
+            // The compute half of a mesh pipeline on a host without mesh
+            // shaders (`crate::meshemu`): its mesh program, lowered as a
+            // compute program.
+            [ms] if ms.stage == "mesh" && g.is_none() && crate::meshemu::on() => Some(ms),
             _ => None,
         };
         if compute.is_none()
@@ -979,6 +986,10 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // A title mesh pipeline on a host without mesh shaders: the vertex
+        // program made for it and the pixel stage, its compute half beside
+        // (`crate::meshemu`).
+        let emulated = compute.is_none() && mesh.is_some() && crate::meshemu::on();
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
@@ -992,16 +1003,18 @@ impl HostPipeline {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                // (the vertex program made for it binds nothing of the title's)
+                (Some(_), _) if emulated => None,
+                (Some(ms), _) => Some((ms, D3D12_SHADER_VISIBILITY_MESH, false)),
+                (None, Some(vs)) => Some((vs, D3D12_SHADER_VISIBILITY_VERTEX, false)),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
-            let mut stages = vec![first];
+            let mut stages: Vec<_> = first.into_iter().collect();
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if mesh.is_some() && !host()?.mesh_shaders() && !crate::meshemu::on() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
@@ -1027,7 +1040,7 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
-        if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
+        if let Some(ms) = mesh.filter(|_| dxils.len() == 2 && !emulated && compute.is_none()) {
             let original = translation(ms, false, fallback, lean)?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
@@ -1497,7 +1510,7 @@ impl HostPipeline {
             });
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
-        let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+        let flags = root_flags(compute.is_some(), mesh.is_some() && !emulated, has_pixel, has_inputs, host.mesh_shaders());
         let root_dwords = root_param_dwords(&params);
         let can_reduce = !lean && bound.iter().any(|stage| stage.translated().host.has_promotions());
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS
@@ -1643,6 +1656,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                emulated: None,
             });
         }
         let Some(g) = g else {
@@ -1671,7 +1685,39 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
-        if mesh.is_some() {
+        // An emulated mesh pipeline (`crate::meshemu`): the vertex program
+        // that draws what its mesh program stored, made for the pixel stage
+        // (stage 0 here, when there is one), and its compute half.
+        let emulation = if emulated {
+            let ms = mesh?;
+            if ms.container.is_empty() {
+                return refuse("an emulated mesh program without its console container", shaders);
+            }
+            let ps = if has_pixel { dxils.first().and_then(|o| o.as_deref()) } else { None };
+            let (vs, layout) = match larp_shader::emit::mesh_emu_vs(&ms.container, ps) {
+                Ok(made) => made,
+                Err(error) => {
+                    tracing::warn!(?shaders, %error, "mesh emulation: no vertex program for the pipeline");
+                    return None;
+                }
+            };
+            if crate::meshemu::groups_per_part(&layout) == 0 {
+                return refuse("an emulated mesh group larger than the scratch buffer (LARP_MESH_SCRATCH_MB)", shaders);
+            }
+            // (its translation, a replaced program's too: a replacement is a
+            // mesh shader)
+            let made = crate::meshemu::compute_half(&ms.hash, lean, || {
+                Self::build(std::slice::from_ref(ms), None, false, true, lean)
+            });
+            let Some(cs) = made else {
+                tracing::warn!(?shaders, "mesh emulation: no compute pipeline for the mesh program");
+                return None;
+            };
+            Some((vs, Box::new(crate::meshemu::Emulated { cs, layout })))
+        } else {
+            None
+        };
+        if mesh.is_some() && emulation.is_none() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
@@ -1710,6 +1756,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                emulated: None,
             });
         }
 
@@ -1719,7 +1766,17 @@ impl HostPipeline {
         // expands each rectangle directly into two CCW triangles (`3 -> 6`
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES && !zero_gs_rect {
+        // The stages as the description names them: an emulated mesh
+        // pipeline's vertex program is its own, and its pixel stage is
+        // stage 0.
+        let (vs_code, ps_code) = match &emulation {
+            Some((vs, _)) => (
+                D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+                code(0),
+            ),
+            None => (code(0), code(1)),
+        };
+        if g.topology.0 == RECTANGLES && !zero_gs_rect && emulation.is_none() {
             let vs = dxils[0].as_deref()?;
             match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -1731,8 +1788,8 @@ impl HostPipeline {
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: code(0),
-            PS: code(1),
+            VS: vs_code,
+            PS: ps_code,
             GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
@@ -1743,7 +1800,7 @@ impl HostPipeline {
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
-            InputLayout: if zero_gs_rect {
+            InputLayout: if zero_gs_rect || emulation.is_some() {
                 D3D12_INPUT_LAYOUT_DESC::default()
             } else {
                 D3D12_INPUT_LAYOUT_DESC {
@@ -1755,6 +1812,7 @@ impl HostPipeline {
             // The console's rectangle and quad types draw as triangles on
             // the host (see `draw`).
             PrimitiveTopologyType: match g.topology.0 {
+                _ if emulation.is_some() => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 _ => g.topology,
             },
@@ -1777,6 +1835,12 @@ impl HostPipeline {
                 "graphics rectangles zero-gs",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
+                &state,
+            ),
+            None if emulation.is_some() => super::blobs::name(
+                "graphics mesh emulation",
+                &root_blob,
+                &[code_bytes(&vs_code), code_bytes(&ps_code)],
                 &state,
             ),
             None => super::blobs::name(
@@ -1835,20 +1899,22 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
+        let no_inputs = zero_gs_rect || emulation.is_some();
+        let (inputs, input_ranges) = input_layout(if no_inputs { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
-            mesh: false,
+            // (an emulated one is the title's mesh pipeline: mesh dispatches draw it)
+            mesh: emulation.is_some(),
             pso,
             root,
             pso_unk,
             root_unk,
             stages: bound,
             name: format!("{shaders:?}").into(),
-            slots: if zero_gs_rect { 0 } else { g.slots() },
+            slots: if no_inputs { 0 } else { g.slots() },
             inputs,
             input_ranges,
             rects: if zero_gs_rect {
@@ -1863,6 +1929,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            emulated: emulation.map(|(_, emulated)| emulated),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

@@ -320,6 +320,8 @@ fn build() -> &'static [u8; 32] {
         // (and whether console waves of 32 run two to a host wave of 64: AMD GCN)
         hash.update(&[u8::from(larp_shader::emit::host_wave64_only())]);
         hash.update(&[u8::from(larp_shader::emit::has_barycentrics())]);
+        // (and whether mesh programs are lowered as compute programs: a host without mesh shaders)
+        hash.update(&[u8::from(larp_shader::emit::has_mesh_shaders())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         hash_amd_settings(&mut hash);
         // And whether the host is NVIDIA's, whose graphics stages read user
