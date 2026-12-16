@@ -4,6 +4,11 @@ name: Build Windows release (Vega)
 # o resultado (vodka-win64.zip) para download em "Artifacts" no fim da execução.
 on:
   workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: 'vodka.exe com a feature diagnostics (LARP_LOOP_REPORT, operacoes nomeadas)'
+        type: boolean
+        default: false
   push:
     branches: [vega-gcn-support]
 
@@ -27,7 +32,12 @@ jobs:
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
       - name: Build release
-        run: .\scripts\build-release.ps1 -SkipInstaller -AllowDirty
+        run: |
+          if ('${{ inputs.diagnostics }}' -eq 'true') {
+            .\scripts\build-release.ps1 -SkipInstaller -AllowDirty -Diagnostics
+          } else {
+            .\scripts\build-release.ps1 -SkipInstaller -AllowDirty
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: vodka-win64-vega

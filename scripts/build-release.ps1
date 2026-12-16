@@ -41,6 +41,9 @@ param(
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
     [switch]$AllowDirty,
+    # vodka.exe with the `diagnostics` feature (the `diag` profile): loop reports,
+    # named operations in crash reports. Test builds only.
+    [switch]$Diagnostics,
     [switch]$Help
 )
 
@@ -220,7 +223,8 @@ if ($WithLinux) {
     }
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
+$exeProfile = if ($Diagnostics) { 'diag' } else { 'release' }
+$exe = Join-Path $TargetDir "$targetTriple\$exeProfile\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
 if ($SkipBuild) {
@@ -277,7 +281,13 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    } {
+        if ($Diagnostics) {
+            cargo build --profile diag --locked -p larp --features diagnostics --target $targetTriple
+        } else {
+            cargo build --release --locked -p larp --target $targetTriple
+        }
+    }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
