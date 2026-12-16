@@ -199,6 +199,11 @@ unsafe impl Sync for Half {}
 pub(crate) struct Indirect {
     pub(crate) signature: ID3D12CommandSignature,
     pub(crate) param: u32,
+    /// Whether a record holds the group word before the scratch word
+    /// ([`convert`] writes them in that order then): the program's group word
+    /// comes first in its root constants, and the runtime takes a signature's
+    /// constants only in the order of their places.
+    pub(crate) group_first: bool,
 }
 
 /// The words of a dispatch record [`convert`] writes.
@@ -240,15 +245,23 @@ fn indirect_signature(cs: &crate::pipeline::host::HostPipeline, words: Words) ->
         },
     };
     let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
-    // The translator asks for the group word right after the scratch word, so both can be one
-    // argument of two words (a record's first two, in that order), naming the root parameter
-    // once. On a Vega 64 every signature of two one-word arguments was refused with
-    // `E_INVALIDARG`; that form is still tried after the first.
+    // The runtime takes a signature's root constants only sorted by their place
+    // (`DestOffsetIn32BitValues`), lowest first, and a record's words are read in the order
+    // of the arguments. On a Vega 64 the translator had put the group word (17) before the
+    // scratch word (18), and the signature that set the scratch word first was refused
+    // (`E_INVALIDARG`) for each program, so every indirect mesh execution was dropped. So the
+    // record's order follows the places: group first when its place is lower ([`convert`]
+    // writes it so), and two neighbouring words are one argument of two words, naming the
+    // root parameter once.
+    let group_first = group < scratch;
+    let (low, high) = if group_first { (group, scratch) } else { (scratch, group) };
     let mut forms: Vec<Vec<D3D12_INDIRECT_ARGUMENT_DESC>> = Vec::new();
-    if group == scratch + 1 {
-        forms.push(vec![constant(scratch, 2), dispatch]);
+    if high == low + 1 {
+        forms.push(vec![constant(low, 2), dispatch]);
     }
-    forms.push(vec![constant(scratch, 1), constant(group, 1), dispatch]);
+    if high != low {
+        forms.push(vec![constant(low, 1), constant(high, 1), dispatch]);
+    }
     let device = &host()?.device;
     let mut refused = Vec::new();
     for arguments in &forms {
@@ -264,7 +277,17 @@ fn indirect_signature(cs: &crate::pipeline::host::HostPipeline, words: Words) ->
         match unsafe { device.CreateCommandSignature(&desc, &cs.root, &mut signature) } {
             Ok(()) => {
                 if let Some(signature) = signature {
-                    return Some(Indirect { signature, param });
+                    if group_first {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::info!(
+                                group,
+                                scratch,
+                                "mesh emulation: indirect records hold the group word before the scratch word"
+                            );
+                        });
+                    }
+                    return Some(Indirect { signature, param, group_first });
                 }
             }
             Err(e) => refused.push(format!("{} arguments: {e}", arguments.len())),
@@ -385,27 +408,47 @@ unsafe impl Send for Converter {}
 // SAFETY: as above.
 unsafe impl Sync for Converter {}
 
-fn converter() -> Option<&'static Converter> {
-    static MADE: OnceLock<Option<Converter>> = OnceLock::new();
-    MADE.get_or_init(|| match make_converter() {
+/// The conversion's source for records of the group word before the scratch
+/// word ([`Indirect::group_first`]): [`CONVERT`] with those two stores
+/// swapped (none if its text no longer has them as written here).
+fn group_first_source() -> Option<String> {
+    const SCRATCH_FIRST: &str = "dst[d] = place;\n                    dst[d + 1u] = a - start;";
+    const GROUP_FIRST: &str = "dst[d] = a - start;\n                    dst[d + 1u] = place;";
+    (CONVERT.matches(SCRATCH_FIRST).count() == 1).then(|| CONVERT.replace(SCRATCH_FIRST, GROUP_FIRST))
+}
+
+fn converter(group_first: bool) -> Option<&'static Converter> {
+    static MADE: [OnceLock<Option<Converter>>; 2] = [OnceLock::new(), OnceLock::new()];
+    MADE[usize::from(group_first)].get_or_init(|| {
+        let source = if group_first {
+            let Some(source) = group_first_source() else {
+                tracing::warn!("mesh emulation: no conversion for records of the group word first; their indirect mesh executions are dropped");
+                return None;
+            };
+            std::borrow::Cow::Owned(source)
+        } else {
+            std::borrow::Cow::Borrowed(CONVERT)
+        };
+        match make_converter(&source) {
         Ok(c) => Some(c),
         Err(e) => {
             tracing::warn!(error = %e, "mesh emulation: no conversion pass; indirect mesh executions are dropped");
             None
         }
+        }
     })
     .as_ref()
 }
 
-fn make_converter() -> windows::core::Result<Converter> {
+fn make_converter(source: &str) -> windows::core::Result<Converter> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            CONVERT.as_ptr().cast(),
-            CONVERT.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("mesh conversion"),
             None,
             None,
@@ -466,12 +509,13 @@ pub(crate) fn convert(
     per: u32,
     vertices: u32,
     first_side: u32,
+    group_first: bool,
 ) -> Option<(ID3D12Resource, u64, Converted)> {
     if stride < 12 || !stride.is_multiple_of(4) || !src_at.is_multiple_of(4) {
         return None;
     }
     let layout = Converted::new(indirect_rounds(), records)?;
-    let c = converter()?;
+    let c = converter(group_first)?;
     let (dst, at) = list.indirect_slot(layout.bytes())?;
     // SAFETY: live D3D12 buffer resources.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress() + src_at, dst.GetGPUVirtualAddress() + at) };
@@ -540,6 +584,14 @@ mod tests {
         assert_eq!(side_after(None), 0);
         assert_eq!(side_after(Some(0)), 1);
         assert_eq!(side_after(Some(1)), 0);
+    }
+
+    #[test]
+    fn the_group_first_conversion_swaps_only_the_two_words() {
+        let source = group_first_source().expect("the stores as written");
+        assert_eq!(source.len(), CONVERT.len());
+        assert!(source.contains("dst[d] = a - start;") && source.contains("dst[d + 1u] = place;"));
+        assert!(!source.contains("dst[d] = place;"));
     }
 
     #[test]

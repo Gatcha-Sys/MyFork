@@ -7681,6 +7681,7 @@ impl State {
             per,
             vertices,
             first_side,
+            indirect.group_first,
         ) else {
             once!(max, stride, "mesh emulation: an indirect mesh execution's records not converted (dropped)");
             return false;
