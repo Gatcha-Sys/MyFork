@@ -800,14 +800,43 @@ const GUARDED: &[&str] = &[
     "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
 ];
 
-pub(crate) fn guard_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_GUARD_RT_DISPATCH").is_ok_and(|s| s.trim() == "1"))
+/// `LARP_GUARD_RT_DISPATCH`: `1` bounds the RT lighting programs of
+/// [`GUARDED`]; `all` bounds every indirect dispatch a program of the title
+/// makes without a group base (those with one have [`bound_split`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    Off,
+    Lighting,
+    All,
 }
 
-/// Only apply to known lighting programs, never to all compute dispatches.
+fn guard() -> Guard {
+    static ON: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_GUARD_RT_DISPATCH").unwrap_or_default();
+        match value.trim() {
+            "1" => Guard::Lighting,
+            "all" => {
+                tracing::info!(
+                    "every indirect dispatch bounded before it runs (LARP_GUARD_RT_DISPATCH=all): a record past \
+                     65,535 groups a dimension, 2^20 a dispatch or the list's budget runs less or empty"
+                );
+                Guard::All
+            }
+            _ => Guard::Off,
+        }
+    })
+}
+
+pub(crate) fn guard_enabled() -> bool {
+    guard() != Guard::Off
+}
+
+/// The known lighting programs, or with `LARP_GUARD_RT_DISPATCH=all` every
+/// program: a dispatch whose records a dropped or wrong pass left as garbage
+/// otherwise runs until the host resets the display driver.
 pub(crate) fn guarded(hash: &str) -> bool {
-    GUARDED.binary_search(&hash).is_ok()
+    guard() == Guard::All || GUARDED.binary_search(&hash).is_ok()
 }
 
 /// Copy the active records into list-owned scratch space. Preserve the

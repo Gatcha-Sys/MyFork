@@ -11079,7 +11079,7 @@ impl State {
                 crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
                     .map(|(b, o)| {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
-                        LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
+                        LOGGED.call_once(|| tracing::info!("indirect dispatch guard: first record bounded (LARP_GUARD_RT_DISPATCH)"));
                         (Some(b), o, kind, stride)
                     })
             } else {
