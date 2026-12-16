@@ -229,36 +229,55 @@ impl Half {
 
 fn indirect_signature(cs: &crate::pipeline::host::HostPipeline, words: Words) -> Option<Indirect> {
     let Words { param, scratch, group } = words;
-    let constant = |dest| D3D12_INDIRECT_ARGUMENT_DESC {
+    let constant = |dest, count| D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
         Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
             Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
                 RootParameterIndex: param,
                 DestOffsetIn32BitValues: dest,
-                Num32BitValuesToSet: 1,
+                Num32BitValuesToSet: count,
             },
         },
     };
-    let arguments = [
-        constant(scratch),
-        constant(group),
-        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
-    ];
-    let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: DISPATCH_WORDS * 4,
-        NumArgumentDescs: arguments.len() as u32,
-        pArgumentDescs: arguments.as_ptr(),
-        NodeMask: 0,
-    };
-    let mut signature: Option<ID3D12CommandSignature> = None;
-    // SAFETY: the description and its arguments live through the call; the
-    // root signature is the half's, which the constants are of.
-    let made = unsafe { host()?.device.CreateCommandSignature(&desc, &cs.root, &mut signature) };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, "mesh emulation: indirect dispatch signature refused");
-        return None;
+    let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+    // The translator asks for the group word right after the scratch word, so both can be one
+    // argument of two words (a record's first two, in that order), naming the root parameter
+    // once. On a Vega 64 every signature of two one-word arguments was refused with
+    // `E_INVALIDARG`; that form is still tried after the first.
+    let mut forms: Vec<Vec<D3D12_INDIRECT_ARGUMENT_DESC>> = Vec::new();
+    if group == scratch + 1 {
+        forms.push(vec![constant(scratch, 2), dispatch]);
     }
-    Some(Indirect { signature: signature?, param })
+    forms.push(vec![constant(scratch, 1), constant(group, 1), dispatch]);
+    let device = &host()?.device;
+    let mut refused = Vec::new();
+    for arguments in &forms {
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: DISPATCH_WORDS * 4,
+            NumArgumentDescs: arguments.len() as u32,
+            pArgumentDescs: arguments.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        // SAFETY: the description and its arguments live through the call; the
+        // root signature is the half's, which the constants are of.
+        match unsafe { device.CreateCommandSignature(&desc, &cs.root, &mut signature) } {
+            Ok(()) => {
+                if let Some(signature) = signature {
+                    return Some(Indirect { signature, param });
+                }
+            }
+            Err(e) => refused.push(format!("{} arguments: {e}", arguments.len())),
+        }
+    }
+    tracing::warn!(
+        ?refused,
+        param,
+        scratch,
+        group,
+        "mesh emulation: indirect dispatch signature refused"
+    );
+    None
 }
 
 type Halves = std::collections::HashMap<(String, bool), std::sync::Arc<Half>>;
