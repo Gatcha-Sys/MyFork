@@ -21,6 +21,16 @@
 //!   seen), of the buffer for a buffer barrier. A buffer has no state to change: buffers in
 //!   the common state promote to the state of each use and decay at the end of each
 //!   `ExecuteCommandLists`.
+//! - One that orders a read of indirect arguments after it (sync `EXECUTE_INDIRECT` or
+//!   `ALL`, access `INDIRECT_ARGUMENT` or `COMMON`) also moves a buffer of ours from the
+//!   common state to `INDIRECT_ARGUMENT` and back ([`indirect_sync`]). A UAV barrier waits
+//!   for the shaders' writes, but only a transition to `INDIRECT_ARGUMENT` makes the driver
+//!   hold the command processor's fetch of the arguments until then: without it a Vega 64
+//!   ran indirect dispatches with the records of before their writer (the title's culling
+//!   chains, records the layer's clamp had bounded, the mesh emulation's conversion) and
+//!   hung in them. The title's own buffer is not moved: it is a heap the title's other
+//!   passes read and write in other states, and a transition of any resource gives the
+//!   whole wait.
 //! - A creation in a layout is the legacy creation in that layout's state. Castable formats
 //!   (relaxed format casting, which needs enhanced barriers) are left out:
 //!   `crate::formatviews` makes no castable texture on such a host.
@@ -90,10 +100,15 @@ pub(crate) fn counts() -> [u64; 2] {
 
 const SYNC_NONE: i32 = 0;
 const SYNC_SPLIT: i32 = 0x8000_0000_u32 as i32;
+const SYNC_ALL: i32 = 0x1;
+const SYNC_EXECUTE_INDIRECT: i32 = 0x800;
+const ACCESS_COMMON: i32 = 0;
+const ACCESS_INDIRECT_ARGUMENT: i32 = 0x200;
 const LAYOUT_UNDEFINED: i32 = -1;
 
 // D3D12_RESOURCE_STATES bits.
 const COMMON: i32 = 0;
+const INDIRECT_ARGUMENT: i32 = 0x200;
 const RENDER_TARGET: i32 = 0x4;
 const UNORDERED: i32 = 0x8;
 const NON_PIXEL: i32 = 0x40;
@@ -471,6 +486,55 @@ fn texture(t: &D3D12_TEXTURE_BARRIER, mask: i32, copy: bool, out: &mut Vec<D3D12
     }
 }
 
+/// Whether a barrier whose second half is `sync` / `access` orders a read of indirect
+/// arguments after it.
+fn before_indirect(sync: i32, access: i32) -> bool {
+    sync & (SYNC_ALL | SYNC_EXECUTE_INDIRECT) != 0 && (access == ACCESS_COMMON || access & ACCESS_INDIRECT_ARGUMENT != 0)
+}
+
+/// The buffer of ours a barrier before a read of indirect arguments moves to
+/// `INDIRECT_ARGUMENT` and back (see the module notes): made once, always in the common
+/// state between barriers. None with `LARP_LEGACY_INDIRECT_SYNC=0`, or if it was not made.
+struct IndirectSync(ManuallyDrop<Option<ID3D12Resource>>);
+// SAFETY: a D3D12 resource, free-threaded; never changed once made.
+unsafe impl Send for IndirectSync {}
+// SAFETY: as above.
+unsafe impl Sync for IndirectSync {}
+
+fn indirect_sync() -> Option<&'static ManuallyDrop<Option<ID3D12Resource>>> {
+    static MADE: std::sync::OnceLock<Option<IndirectSync>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        if std::env::var("LARP_LEGACY_INDIRECT_SYNC").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")) {
+            tracing::info!("legacy barriers: no transition before indirect arguments are read (LARP_LEGACY_INDIRECT_SYNC=0)");
+            return None;
+        }
+        let device = &crate::host::host()?.device;
+        let desc = crate::poolheap::buffer_desc(256);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: the heap, description and out pointer live through the call.
+        let made = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+        };
+        match (made, resource) {
+            (Ok(()), Some(resource)) => {
+                crate::host::name(&resource, || "VODKA indirect argument sync (legacy barriers)".into());
+                tracing::info!(
+                    "legacy barriers: a barrier before indirect arguments are read also moves a buffer of ours to \
+                     INDIRECT_ARGUMENT and back, so the command processor reads them after their writers"
+                );
+                Some(IndirectSync(ManuallyDrop::new(Some(resource))))
+            }
+            (made, _) => {
+                tracing::warn!(error = ?made.err(), "legacy barriers: no buffer for the transition before indirect arguments");
+                None
+            }
+        }
+    })
+    .as_ref()
+    .map(|s| &s.0)
+}
+
 /// `groups` recorded into `list`: as they are where the host has enhanced barriers, else as
 /// the legacy barriers they stand for (see the module notes).
 ///
@@ -484,6 +548,7 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
         }
         let mut out: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
         let mut global = false;
+        let mut indirect = false;
         let kind = list.GetType();
         let mask = allowed(kind);
         let copy = kind == D3D12_COMMAND_LIST_TYPE_COPY;
@@ -492,9 +557,12 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
             match g.Type {
                 D3D12_BARRIER_TYPE_GLOBAL => {
                     let all = std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, n);
-                    global |= all.iter().any(|b| {
-                        b.SyncBefore.0 != SYNC_NONE && b.SyncAfter.0 != SYNC_NONE && b.SyncAfter.0 != SYNC_SPLIT
-                    });
+                    for b in all {
+                        if b.SyncBefore.0 != SYNC_NONE && b.SyncAfter.0 != SYNC_NONE && b.SyncAfter.0 != SYNC_SPLIT {
+                            global = true;
+                            indirect |= before_indirect(b.SyncAfter.0, b.AccessAfter.0);
+                        }
+                    }
                 }
                 D3D12_BARRIER_TYPE_BUFFER => {
                     let all = std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, n);
@@ -502,6 +570,7 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
                         if b.SyncBefore.0 == SYNC_NONE || b.SyncAfter.0 == SYNC_NONE || b.SyncAfter.0 == SYNC_SPLIT {
                             continue;
                         }
+                        indirect |= before_indirect(b.SyncAfter.0, b.AccessAfter.0);
                         if b.pResource.is_some() {
                             out.push(uav(Some(&b.pResource)));
                         } else {
@@ -521,10 +590,19 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, groups: &[D3D12_
         if global {
             out.push(uav(None));
         }
+        // (A copy list has no indirect arguments to read.)
+        let sync = if indirect && !copy { indirect_sync() } else { None };
+        if let Some(sync) = sync {
+            out.push(transition(sync, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, COMMON, INDIRECT_ARGUMENT));
+        }
         COUNTS[0].fetch_add(1, Ordering::Relaxed);
         COUNTS[1].fetch_add(out.len() as u64, Ordering::Relaxed);
         if !out.is_empty() {
             list.ResourceBarrier(&out);
+        }
+        if let Some(sync) = sync {
+            // Back to the common state, so that every such barrier moves it from there.
+            list.ResourceBarrier(&[transition(sync, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, INDIRECT_ARGUMENT, COMMON)]);
         }
     }
 }
@@ -542,6 +620,17 @@ mod tests {
             FirstPlane: p0,
             NumPlanes: np,
         }
+    }
+
+    #[test]
+    fn indirect_reads_are_found_by_their_barriers_second_half() {
+        // the title's barrier to execute-indirect, and the layer's after a clamp
+        assert!(before_indirect(SYNC_EXECUTE_INDIRECT, ACCESS_INDIRECT_ARGUMENT));
+        // everything after it, any access
+        assert!(before_indirect(SYNC_ALL, ACCESS_COMMON));
+        // a compute read only, or all syncs for a shader read only
+        assert!(!before_indirect(0x80, 0x8));
+        assert!(!before_indirect(SYNC_ALL, 0x8));
     }
 
     #[test]
