@@ -48,5 +48,6 @@ Try one change at a time and keep the log of each run.
 | `LARP_MESH_EMULATION=0` | Off: mesh pipelines are refused, as before this build. |
 | `LARP_MESH_SCRATCH_MB=128` | The scratch buffer the mesh programs write to, in MiB (default 64, 8 to 512). Each half holds one part; larger means fewer parts and barriers per big mesh dispatch, at the cost of card memory. |
 | `LARP_MESH_INDIRECT_ROUNDS=12` | How many rounds (each half of the scratch buffer) one indirect mesh dispatch may take (default 8, 1 to 16). Groups past the last round are not drawn; each round costs a barrier even when empty. Raise it if parts of the world are missing only where the title draws indirectly; lower it if the mesh draws cost too much GPU time. |
+| `LARP_MESH_EMU_EXPLODED=0` | Emulated mesh draws draw triangles with an exploded corner again (a position that is not finite or past 2^27 in a component). By default they are left out: one of them covers the whole screen, and a draw of them can hang a Vega past the driver's timeout. For comparison only. |
 
 The log says `mesh emulation: mesh programs run as compute programs` once when it starts, and `indirect mesh executions run in rounds` with the capacity in groups the first time the title draws indirectly.

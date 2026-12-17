@@ -147,7 +147,8 @@ pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use lower::{has_mesh_shaders, set_host_mesh_shaders};
 pub use meshemu::{
-    MESH_EMU_CONVERT, MESH_EMU_DISPATCH_WORDS, MESH_EMU_DRAW_WORDS, MESH_EMU_MOST_ROUNDS, mesh_emu_layout, mesh_emu_vs,
+    MESH_EMU_CONVERT, MESH_EMU_DISPATCH_WORDS, MESH_EMU_DRAW_WORDS, MESH_EMU_MOST_ROUNDS, exploded_cull as mesh_emu_exploded_cull,
+    mesh_emu_layout, mesh_emu_vs,
 };
 pub(crate) use meshemu::mesh_layout;
 pub use shader::{MeshLayout, mesh_scratch_slot};

@@ -8233,6 +8233,9 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        if emulated {
+            self.mesh_emu_unwritten_vertices(mesh);
+        }
         // `LARP_MESH_EXACT=1` with a plan: the call and the culls go at the
         // plan's block exit, with the program's own counts (`mesh_counts_at`).
         if self.mesh_exact_live() {
@@ -8252,6 +8255,33 @@ impl<'a> Lower<'a> {
             self.mesh_fallback_group();
         }
         Ok(())
+    }
+
+    /// An emulated mesh program: lane n stores a NaN in the first component
+    /// of vertex n's position before the program runs, so a vertex place it
+    /// does not store this time reads as exploded, not as what another
+    /// program left there, and the vertex program leaves out each triangle
+    /// naming it (`meshemu::build`, `LARP_MESH_EMU_EXPLODED`). The program
+    /// stores vertex n from lane n too (the fixed-count lowering), after
+    /// this in the same lane.
+    fn mesh_emu_unwritten_vertices(&mut self, mesh: super::shader::Mesh) {
+        if !super::meshemu::exploded_cull() {
+            return;
+        }
+        let Some(id) = self.s.outputs.iter().position(|o| o.kind == 3 && o.comp == 9) else {
+            return;
+        };
+        let threads = self.s.threads.expect("mesh")[0];
+        let flat = self.mesh_thread();
+        let guard = (threads > mesh.max_vertices).then(|| {
+            let most = self.s.m.i32(mesh.max_vertices);
+            self.s.m.cmp(self.cur, pred::IULT, flat, most)
+        });
+        let at = self.begin_guarded(guard);
+        let void = self.s.t.void;
+        let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(0), self.s.m.f32(0x7fc0_0000), flat];
+        self.s.op(self.cur, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+        self.end_guarded(at, &[]);
     }
 
     /// Mesh: the culls of every primitive of the declared count before any

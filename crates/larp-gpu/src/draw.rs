@@ -7109,6 +7109,19 @@ impl State {
         }
     }
 
+    /// A marker naming a part of an emulated mesh dispatch or execution
+    /// (`what`, then the pipeline) before it, for a GPU crash's report:
+    /// with device-removed data on, or in a diagnostics build its op text.
+    fn note_mesh_part(&self, list: &HostList, compute: bool, what: impl FnOnce() -> String) {
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = compute;
+            list.note_program(|| self.program_text(&what()));
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(what(), compute));
+    }
+
     /// What a draw or dispatch runs, for the device-removed report
     /// (diagnostics): the pipeline, then per stage the user data it gets
     /// (with the view at that heap index, if one is), the host addresses
@@ -7574,6 +7587,11 @@ impl State {
                 if wait {
                     list.list.ResourceBarrier(&barrier);
                 }
+            }
+            // (With DRED markers: a GPU crash's report names the program of each part.)
+            self.note_mesh_part(list, true, || format!("mesh {n} group(s): compute half"));
+            // SAFETY: as above.
+            unsafe {
                 // The part's groups before it and its side's first place
                 // (0, as the bind set them, otherwise).
                 let group = emulated.half.cs.group_base.filter(|_| base != 0);
@@ -7601,6 +7619,7 @@ impl State {
                 return false;
             }
             let topology = self.host_topology;
+            self.note_mesh_part(list, false, || format!("mesh {n} group(s): draw"));
             // SAFETY: an open list with the graphics half bound.
             unsafe {
                 if topology != Some(4) {
@@ -7674,7 +7693,7 @@ impl State {
         let first_side = crate::meshemu::side_after(self.mesh_side);
         let mut wait = self.mesh_side.is_none();
         // (With DRED markers: a GPU crash's report names the program of each part.)
-        list.note_program(|| self.program_text(&format!("mesh conversion of {max} record(s)")));
+        self.note_mesh_part(list, true, || format!("mesh conversion of {max} record(s)"));
         let Some((converted, at, layout)) = crate::meshemu::convert(
             list,
             (&args.buffer, offset),
@@ -7718,7 +7737,7 @@ impl State {
                     list.list.ResourceBarrier(&barrier);
                 }
             }
-            list.note_program(|| self.program_text(&format!("mesh indirect, round {k}: compute half")));
+            self.note_mesh_part(list, true, || format!("mesh indirect, round {k}: compute half"));
             // SAFETY: as above.
             unsafe {
                 list.list.ExecuteIndirect(
@@ -7745,7 +7764,7 @@ impl State {
                 return false;
             }
             let topology = self.host_topology;
-            list.note_program(|| self.program_text(&format!("mesh indirect, round {k}: draw")));
+            self.note_mesh_part(list, false, || format!("mesh indirect, round {k}: draw"));
             // SAFETY: an open list with the graphics half bound.
             unsafe {
                 if topology != Some(4) {

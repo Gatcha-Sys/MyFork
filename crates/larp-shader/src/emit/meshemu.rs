@@ -317,6 +317,18 @@ fn plan(
     }
 }
 
+/// [`build`]'s bound on a corner's position components, as the bits of
+/// their magnitude: 2^27. A world the size of a city in clip space stays
+/// far below it.
+const EXPLODED_BITS: u32 = 0x4d00_0000;
+
+/// Whether emulated mesh draws leave out a triangle with an exploded
+/// corner ([`build`]): `LARP_MESH_EMU_EXPLODED`, on unless `0`.
+pub fn exploded_cull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("LARP_MESH_EMU_EXPLODED"))
+}
+
 /// The vertex program of [`mesh_emu_vs`] with `outputs` planned.
 fn build(layout: MeshLayout, outputs: &[(SigElement, Source)]) -> Vec<u8> {
     let element = |name: &str, kind: u8, row: u32| SigElement {
@@ -395,14 +407,44 @@ fn build(layout: MeshLayout, outputs: &[(SigElement, Source)]) -> Vec<u8> {
         let beyond = s.m.cmp(b, pred::IUGE, i, most);
         culled = s.m.bin(b, Bin::Or, culled, beyond);
     }
+    let vstride = k(&mut s, layout.vertex_stride());
+    let vfirst = k(&mut s, layout.vertices_at());
+    // Exploded: a corner whose position is not finite or past 2^27 in a
+    // component (the magnitude of its bits, so a NaN or an infinity is past
+    // it too). That is garbage, not geometry: a vertex place the group did
+    // not store this time (it holds what another program left there) or
+    // data the title had not written yet. One such corner draws a triangle
+    // across the whole target, each of its pixels shaded; on a Vega 64 a
+    // draw of them ran past the display driver's timeout, every time in an
+    // emulated mesh draw. Each corner reads all three positions, so the
+    // three agree.
+    if exploded_cull()
+        && let Some(n) = outputs.iter().find_map(|(e, src)| match *src {
+            Source::Vertex(n) if e.kind == 3 => Some(n),
+            _ => None,
+        })
+    {
+        let off = k(&mut s, 16 * n);
+        let magnitude = k(&mut s, 0x7fff_ffff);
+        let most = k(&mut s, EXPLODED_BITS);
+        for i in [i0, i1, i2] {
+            let at = s.m.bin(b, Bin::Mul, i, vstride);
+            let at = s.m.bin(b, Bin::Add, base, at);
+            let at = s.m.bin(b, Bin::Add, at, vfirst);
+            let at = s.m.bin(b, Bin::Add, at, off);
+            for c in load(&mut s, at) {
+                let m = s.m.bin(b, Bin::And, c, magnitude);
+                let past = s.m.cmp(b, pred::IUGT, m, most);
+                culled = s.m.bin(b, Bin::Or, culled, past);
+            }
+        }
+    }
     let (zero, one) = (k(&mut s, 0), k(&mut s, 1));
     let is_first = s.m.cmp(b, pred::EQ, corner, zero);
     let is_second = s.m.cmp(b, pred::EQ, corner, one);
     let index = s.m.select(b, is_second, i1, i2);
     let index = s.m.select(b, is_first, i0, index);
     let index = s.m.select(b, culled, zero, index);
-    let vstride = k(&mut s, layout.vertex_stride());
-    let vfirst = k(&mut s, layout.vertices_at());
     let vertex_off = s.m.bin(b, Bin::Mul, index, vstride);
     let vertex_at = s.m.bin(b, Bin::Add, base, vertex_off);
     let vertex_at = s.m.bin(b, Bin::Add, vertex_at, vfirst);
@@ -681,6 +723,26 @@ mod tests {
         let mut sorted = masks.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, [1, 1, 3, 15]);
+    }
+
+    #[test]
+    fn a_corner_past_two_to_the_27th_or_not_finite_is_exploded() {
+        let layout = MeshLayout { vertex_elements: 2, primitive_elements: 1, max_vertices: 64, max_primitives: 64 };
+        let vertices = [el("SV_Position", 3, 0, 4), el("TEXCOORD", 0, 1, 2)];
+        let prims = [el("PRIM", 0, 0, 1)];
+        let wanted = [el("SV_Position", 3, 0, 4), el("TEXCOORD", 0, 1, 2), el("PRIM", 0, 2, 1)];
+        let out = plan(&vertices, &prims, &wanted).expect("planned");
+        let dxil = build(layout, &out);
+        let c = Container::parse(&dxil).expect("a container");
+        assert!(c.part(FourCC::DXIL).is_some());
+        // On unless `LARP_MESH_EMU_EXPLODED=0`.
+        assert!(exploded_cull() || std::env::var_os("LARP_MESH_EMU_EXPLODED").is_some());
+        // 2^27 as float bits.
+        assert_eq!(f32::from_bits(EXPLODED_BITS), 134_217_728.0);
+        // Past it: NaN, infinity and 2^28 (by magnitude, either sign); not 2^27 itself.
+        let past = |f: f32| f.to_bits() & 0x7fff_ffff > EXPLODED_BITS;
+        assert!(past(f32::NAN) && past(f32::INFINITY) && past(-f32::INFINITY) && past(2.0f32.powi(28)) && past(-2.0f32.powi(28)));
+        assert!(!past(2.0f32.powi(27)) && !past(-1.0e7) && !past(0.0) && !past(-0.0) && !past(1.0e-30));
     }
 
     #[test]

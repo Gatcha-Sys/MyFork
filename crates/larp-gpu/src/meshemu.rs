@@ -100,8 +100,10 @@ pub(crate) fn scratch() -> Option<&'static ID3D12Resource> {
             tracing::info!(
                 mib = bytes >> 20,
                 slot = larp_shader::emit::mesh_scratch_slot(),
+                exploded_cull = larp_shader::emit::mesh_emu_exploded_cull(),
                 "mesh emulation: mesh programs run as compute programs and their outputs are drawn \
-                 (the host has no mesh shaders; LARP_MESH_EMULATION=0 refuses them instead)"
+                 (the host has no mesh shaders; LARP_MESH_EMULATION=0 refuses them instead); triangles with an exploded \
+                 corner are left out (LARP_MESH_EMU_EXPLODED=0 draws them)"
             );
             Some(Scratch(buffer))
         })
