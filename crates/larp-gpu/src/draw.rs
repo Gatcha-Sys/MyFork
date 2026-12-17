@@ -7673,6 +7673,8 @@ impl State {
         // the sides in turn, as parts do.
         let first_side = crate::meshemu::side_after(self.mesh_side);
         let mut wait = self.mesh_side.is_none();
+        // (With DRED markers: a GPU crash's report names the program of each part.)
+        list.note_program(|| self.program_text(&format!("mesh conversion of {max} record(s)")));
         let Some((converted, at, layout)) = crate::meshemu::convert(
             list,
             (&args.buffer, offset),
@@ -7715,6 +7717,10 @@ impl State {
                 if std::mem::take(&mut wait) {
                     list.list.ResourceBarrier(&barrier);
                 }
+            }
+            list.note_program(|| self.program_text(&format!("mesh indirect, round {k}: compute half")));
+            // SAFETY: as above.
+            unsafe {
                 list.list.ExecuteIndirect(
                     &indirect.signature,
                     layout.records_per_round(),
@@ -7739,6 +7745,7 @@ impl State {
                 return false;
             }
             let topology = self.host_topology;
+            list.note_program(|| self.program_text(&format!("mesh indirect, round {k}: draw")));
             // SAFETY: an open list with the graphics half bound.
             unsafe {
                 if topology != Some(4) {
